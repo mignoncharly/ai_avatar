@@ -1,0 +1,1164 @@
+You are a senior DevOps engineer specialized in Ubuntu VPS deployments, Nginx, SSL, systemd, FastAPI, Next.js, Redis, Celery, PostgreSQL/Supabase, and production SaaS hosting.
+
+Context:
+I own the domain docufisc.de at DomainFactory.
+The domain already points to my IONOS Ubuntu VPS.
+The VPS public IP is:
+
+82.165.94.233
+
+I want to deploy a new SaaS app called “ItsMe Avatar SaaS” on:
+
+Frontend:
+https://itsme-avatar.docufisc.de
+
+Backend API:
+https://api-itsme-avatar.docufisc.de
+
+The existing Docufisc app on docufisc.de must continue working and must not be broken.
+
+The SaaS project will be uploaded as itsme.zip from my local computer to the server, next to my existing app folder:
+
+/home/mignon/itsme.zip
+
+My existing app is located around:
+
+/home/mignon/app
+
+The new app should be isolated from the existing Docufisc app.
+
+Target production app path:
+
+/opt/ai-avatar-pipeline
+
+Linux service user:
+
+avatarapp
+
+Important:
+- Do not remove, overwrite, or damage the existing docufisc.de configuration.
+- Inspect the server before changing anything.
+- Back up Nginx and relevant config files before editing.
+- Do not expose internal ports publicly.
+- Use production best practices.
+- Explain every file created or modified.
+- Provide exact commands.
+- Use French as the default user-facing language if the app has frontend text.
+- If the SaaS has German legal/accounting/DATEV-style output, generate that part in German.
+
+Production domains to use:
+APP_DOMAIN=itsme-avatar.docufisc.de
+API_DOMAIN=api-itsme-avatar.docufisc.de
+SERVER_IP=82.165.94.233
+APP_DIR=/opt/ai-avatar-pipeline
+DEPLOY_USER=avatarapp
+
+Important security warning:
+Do not expose the app to public users until the Critical and High findings from SECURITY_REVIEW.md are resolved, especially:
+- Large upload handling through backend memory.
+- Vulnerable backend dependencies.
+- Webhook SSRF protection.
+- Webhook signing secret design.
+- Auth tokens stored in localStorage.
+- Missing CSP/HSTS/security headers.
+- Incorrect Permissions-Policy for camera/microphone.
+- Production CORS and HTTPS-only configuration.
+- Rotation of all secrets used during development.
+
+==================================================
+1. DNS AT DOMAINFACTORY
+==================================================
+
+Create these DNS records: (already done)
+
+A  itsme-avatar.docufisc.de      82.165.94.233
+A  api-itsme-avatar.docufisc.de  82.165.94.233
+
+Verify from the VPS or local computer:
+
+dig +short itsme-avatar.docufisc.de
+dig +short api-itsme-avatar.docufisc.de
+nslookup itsme-avatar.docufisc.de
+nslookup api-itsme-avatar.docufisc.de
+
+Expected result:
+
+82.165.94.233
+
+If DNS is not ready, stop before requesting SSL.
+
+==================================================
+2. INITIAL SERVER INSPECTION
+==================================================
+
+SSH into the server:
+
+ssh root@82.165.94.233
+
+Run read-only inspection commands first:
+
+lsb_release -a
+sudo systemctl status nginx --no-pager
+ls -la /etc/nginx/sites-available
+ls -la /etc/nginx/sites-enabled
+sudo nginx -T
+sudo ss -tulpn
+sudo ufw status
+sudo certbot certificates
+ps aux | grep -E "node|python|gunicorn|uvicorn|pm2|celery" | grep -v grep
+docker ps 2>/dev/null || true
+pm2 list 2>/dev/null || true
+ls -la /var/www
+ls -la /home
+ls -la /home/mignon 2>/dev/null || true
+ls -la /opt
+
+Identify:
+- Ubuntu version.
+- Whether Nginx is active.
+- Existing Nginx sites.
+- Which ports are already used.
+- Whether Certbot is already installed.
+- Whether Redis, Python, Node.js, PM2, Docker, or systemd services are already used.
+- How the existing docufisc.de app is currently served.
+
+==================================================
+3. BACKUP BEFORE CHANGES
+==================================================
+
+Before editing production configuration:
+
+sudo cp -r /etc/nginx /etc/nginx.backup.$(date +%F-%H%M)
+
+If existing app configs are discovered, back them up too.
+
+Do not modify the existing docufisc.de Nginx config except if absolutely required, and only after backing it up.
+
+==================================================
+4. INSTALL SERVER PACKAGES
+==================================================
+
+Install required packages:
+
+apt update
+apt upgrade -y
+apt install -y nginx git curl ca-certificates unzip python3-venv python3-pip ffmpeg redis-server redis-tools certbot python3-certbot-nginx
+
+Install Node.js 20+:
+
+curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
+apt install -y nodejs
+
+Verify:
+
+node --version
+npm --version
+python3 --version
+nginx -v
+
+==================================================
+5. FIREWALL
+==================================================
+
+Allow SSH, HTTP, and HTTPS:
+
+ufw allow OpenSSH
+ufw allow 'Nginx Full'
+ufw status
+
+Important:
+Do not enable UFW blindly if it is inactive and SSH access is not safely configured. Avoid locking me out of the VPS.
+
+Internal ports must not be public:
+- 3000 frontend
+- 8000 backend
+- 6379 Redis
+- database ports
+
+The app should listen only on 127.0.0.1 behind Nginx.
+
+==================================================
+6. CREATE APP USER
+==================================================
+
+Create a dedicated service user:
+
+adduser --system --group --home /opt/ai-avatar-pipeline avatarapp
+
+Create app directory:
+
+mkdir -p /opt/ai-avatar-pipeline
+
+==================================================
+7. UPLOAD AND EXTRACT APP
+==================================================
+
+The local file itsme.zip will be uploaded to:
+
+/home/mignon/itsme.zip
+
+After upload, extract it:
+
+unzip /home/mignon/itsme.zip -d /opt/ai-avatar-pipeline
+
+Then inspect the extracted structure:
+
+ls -la /opt/ai-avatar-pipeline
+find /opt/ai-avatar-pipeline -maxdepth 3 -type f | head -100
+
+Expected structure may include:
+
+/opt/ai-avatar-pipeline/backend
+/opt/ai-avatar-pipeline/frontend
+/opt/ai-avatar-pipeline/scripts
+
+Set ownership:
+
+chown -R avatarapp:avatarapp /opt/ai-avatar-pipeline
+
+==================================================
+8. REDIS CONFIGURATION
+==================================================
+
+Edit Redis config:
+
+nano /etc/redis/redis.conf
+
+Recommended production settings:
+
+bind 127.0.0.1 ::1
+protected-mode yes
+requirepass <REDIS_PASSWORD>
+
+Generate Redis password:
+
+openssl rand -hex 32
+
+Restart Redis:
+
+systemctl restart redis-server
+systemctl enable redis-server
+
+Test:
+
+redis-cli -a <REDIS_PASSWORD> ping
+
+Expected:
+
+PONG
+
+==================================================
+9. BACKEND ENVIRONMENT FILE
+==================================================
+
+Create protected backend env file:
+
+mkdir -p /etc/ai-avatar-pipeline
+touch /etc/ai-avatar-pipeline/backend.env
+chmod 600 /etc/ai-avatar-pipeline/backend.env
+nano /etc/ai-avatar-pipeline/backend.env
+
+Use this template:
+
+APP_ENV=production
+LOG_LEVEL=INFO
+LOG_FORMAT=json
+RELEASE_VERSION=production
+
+FRONTEND_URL=https://itsme-avatar.docufisc.de
+BACKEND_PUBLIC_URL=https://api-itsme-avatar.docufisc.de
+CORS_ORIGINS=https://itsme-avatar.docufisc.de
+
+DATABASE_URL=postgresql+psycopg2://<SUPABASE_DB_USER>:<SUPABASE_DB_PASSWORD>@<SUPABASE_DB_HOST>:5432/<SUPABASE_DB_NAME>
+DB_POOL_SIZE=10
+DB_MAX_OVERFLOW=20
+DB_POOL_TIMEOUT_SECONDS=30
+
+REDIS_URL=redis://:<REDIS_PASSWORD>@127.0.0.1:6379/0
+REDIS_TIMEOUT_SECONDS=0.25
+
+JWT_SECRET_KEY=<LONG_RANDOM_SECRET>
+JWT_ALGORITHM=HS256
+ACCESS_TOKEN_EXPIRE_MINUTES=60
+
+SUPABASE_URL=<SUPABASE_URL>
+SUPABASE_SERVICE_ROLE_KEY=<SUPABASE_SERVICE_ROLE_KEY>
+SUPABASE_STORAGE_BUCKET=itsme-media
+
+OPENAI_API_KEY=<OPENAI_API_KEY>
+OPENAI_MODEL=gpt-5.4-mini
+OPENAI_RATE_LIMIT_PER_MINUTE=60
+
+ELEVENLABS_API_KEY=<ELEVENLABS_API_KEY>
+ELEVENLABS_RATE_LIMIT_PER_MINUTE=60
+
+HEYGEN_API_KEY=<HEYGEN_API_KEY>
+HEYGEN_DEFAULT_CONSENT_VIDEO_URL=
+HEYGEN_RATE_LIMIT_PER_MINUTE=60
+
+STRIPE_SECRET_KEY=<STRIPE_SECRET_KEY>
+STRIPE_WEBHOOK_SECRET=<STRIPE_WEBHOOK_SECRET>
+STRIPE_STARTER_PRICE_ID=<STRIPE_STARTER_PRICE_ID>
+STRIPE_CREATOR_PRICE_ID=<STRIPE_CREATOR_PRICE_ID>
+STRIPE_PRO_PRICE_ID=<STRIPE_PRO_PRICE_ID>
+STRIPE_CUSTOMER_PORTAL_RETURN_URL=https://itsme-avatar.docufisc.de/dashboard/billing
+
+RATE_LIMIT_ENABLED=true
+AUTH_RATE_LIMIT_RPS=20
+LOGIN_LOCKOUT_MAX_ATTEMPTS=5
+LOGIN_LOCKOUT_MINUTES=15
+PASSWORD_RESET_TOKEN_MINUTES=30
+EMAIL_VERIFICATION_TOKEN_HOURS=24
+EMAIL_DELIVERY_ENABLED=true
+EMAIL_PROVIDER=brevo
+EMAIL_FROM_ADDRESS=no-reply@docufisc.de
+EMAIL_FROM_NAME=ItsMe
+EMAIL_REPLY_TO_ADDRESS=support@docufisc.de
+EMAIL_SECURITY_CONTACT=security@docufisc.de
+EMAIL_TIMEOUT_SECONDS=10
+BREVO_API_KEY=<BREVO_API_KEY>
+BREVO_API_URL=https://api.brevo.com/v3/smtp/email
+BREVO_MARKETING_ENABLED=false
+BREVO_MARKETING_LIST_ID=
+FREE_RATE_LIMIT_RPS=10
+STARTER_RATE_LIMIT_RPS=1
+CREATOR_RATE_LIMIT_RPS=5
+PRO_RATE_LIMIT_RPS=20
+
+EXTERNAL_API_TIMEOUT_SECONDS=30
+METRICS_ENABLED=true
+METRICS_TOKEN=<LONG_RANDOM_METRICS_TOKEN>
+INTERNAL_API_TOKEN=<LONG_RANDOM_INTERNAL_TOKEN>
+ERROR_TRACKING_DSN=
+
+WORKER_DEFAULT_CONCURRENCY=2
+WORKER_AVATAR_CONCURRENCY=1
+WORKER_VIDEO_CONCURRENCY=1
+WORKER_BILLING_CONCURRENCY=1
+WORKER_MAINTENANCE_CONCURRENCY=1
+WORKER_WEBHOOK_CONCURRENCY=1
+
+STUCK_JOB_AFTER_MINUTES=60
+
+Generate secrets with:
+
+openssl rand -hex 32
+
+Important:
+- Never place SUPABASE_SERVICE_ROLE_KEY in frontend env.
+- Never place BREVO_API_KEY in frontend env.
+- Never commit .env files.
+- Rotate all keys that were shared or used during local setup.
+- If delaying Stripe, do not set APP_ENV=production unless startup checks are adjusted, because production checks may require Stripe values.
+
+Zoho Mail hosts human inboxes. Brevo sends app email. Complete Zoho MX/SPF/DKIM and Brevo sender-domain SPF/DKIM/DMARC setup before enabling production delivery.
+
+==================================================
+10. FRONTEND ENVIRONMENT FILE
+==================================================
+
+Create:
+
+cd /opt/ai-avatar-pipeline/frontend
+nano .env.production
+
+Use:
+
+NEXT_PUBLIC_API_BASE_URL=https://api-itsme-avatar.docufisc.de
+NEXT_PUBLIC_ERROR_TRACKING_ENDPOINT=
+
+Important for phone QR flow:
+
+FRONTEND_URL must be:
+https://itsme-avatar.docufisc.de
+
+BACKEND_PUBLIC_URL must be:
+https://api-itsme-avatar.docufisc.de
+
+NEXT_PUBLIC_API_BASE_URL must be:
+https://api-itsme-avatar.docufisc.de
+
+Otherwise phone recording links may not work correctly.
+
+Set ownership:
+
+chown -R avatarapp:avatarapp /opt/ai-avatar-pipeline/frontend
+
+==================================================
+11. SUPABASE SETUP
+==================================================
+
+In Supabase:
+
+Bucket name:
+itsme-media
+
+Bucket visibility:
+Private / public disabled
+
+Restrict MIME types where possible:
+
+video/mp4
+video/quicktime
+video/webm
+audio/mpeg
+audio/mp3
+audio/wav
+audio/x-wav
+audio/mp4
+audio/aac
+
+Restrict file size according to the plan limit.
+
+The backend uses the Supabase service role key server-side only.
+
+==================================================
+12. INSTALL BACKEND
+==================================================
+
+cd /opt/ai-avatar-pipeline/backend
+
+python3 -m venv .venv
+.venv/bin/python -m pip install --upgrade pip
+.venv/bin/python -m pip install -r requirements.txt
+
+Set ownership:
+
+chown -R avatarapp:avatarapp /opt/ai-avatar-pipeline/backend
+
+Run migrations:
+
+cd /opt/ai-avatar-pipeline/backend
+set -a
+. /etc/ai-avatar-pipeline/backend.env
+set +a
+.venv/bin/python -m alembic upgrade head
+.venv/bin/python -m alembic current
+
+Expected head:
+
+0014_avatar_capture
+
+==================================================
+13. BUILD FRONTEND
+==================================================
+
+cd /opt/ai-avatar-pipeline/frontend
+npm install
+npm run build
+
+Set ownership:
+
+chown -R avatarapp:avatarapp /opt/ai-avatar-pipeline/frontend
+
+==================================================
+14. SYSTEMD API SERVICE
+==================================================
+
+Create:
+
+nano /etc/systemd/system/ai-avatar-api.service
+
+Content:
+
+[Unit]
+Description=ItsMe FastAPI Backend
+After=network.target redis-server.service
+
+[Service]
+User=avatarapp
+Group=avatarapp
+WorkingDirectory=/opt/ai-avatar-pipeline/backend
+EnvironmentFile=/etc/ai-avatar-pipeline/backend.env
+ExecStart=/opt/ai-avatar-pipeline/backend/.venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --proxy-headers
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
+
+==================================================
+15. SYSTEMD FRONTEND SERVICE
+==================================================
+
+Create:
+
+nano /etc/systemd/system/ai-avatar-frontend.service
+
+Content:
+
+[Unit]
+Description=ItsMe Next.js Frontend
+After=network.target
+
+[Service]
+User=avatarapp
+Group=avatarapp
+WorkingDirectory=/opt/ai-avatar-pipeline/frontend
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/npm run start -- --hostname 127.0.0.1 --port 3000
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
+
+==================================================
+16. SYSTEMD WORKER TEMPLATE
+==================================================
+
+Create:
+
+nano /etc/systemd/system/ai-avatar-worker@.service
+
+Content:
+
+[Unit]
+Description=ItsMe Celery Worker %i
+After=network.target redis-server.service ai-avatar-api.service
+
+[Service]
+User=avatarapp
+Group=avatarapp
+WorkingDirectory=/opt/ai-avatar-pipeline
+EnvironmentFile=/etc/ai-avatar-pipeline/backend.env
+ExecStart=/bin/bash /opt/ai-avatar-pipeline/scripts/start-worker.sh %i
+Restart=always
+RestartSec=5
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target
+
+Worker queues to enable:
+- default
+- avatar
+- video
+- billing
+- maintenance
+- webhooks
+
+==================================================
+17. SYSTEMD CELERY BEAT
+==================================================
+
+Create:
+
+nano /etc/systemd/system/ai-avatar-beat.service
+
+Content:
+
+[Unit]
+Description=ItsMe Celery Beat
+After=network.target redis-server.service
+
+[Service]
+User=avatarapp
+Group=avatarapp
+WorkingDirectory=/opt/ai-avatar-pipeline/backend
+EnvironmentFile=/etc/ai-avatar-pipeline/backend.env
+ExecStart=/opt/ai-avatar-pipeline/backend/.venv/bin/python -m celery -A app.core.celery_app.celery_app beat --loglevel=INFO
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+
+==================================================
+18. ENABLE AND START SERVICES
+==================================================
+
+systemctl daemon-reload
+
+systemctl enable ai-avatar-api
+systemctl enable ai-avatar-frontend
+systemctl enable ai-avatar-worker@default
+systemctl enable ai-avatar-worker@avatar
+systemctl enable ai-avatar-worker@video
+systemctl enable ai-avatar-worker@billing
+systemctl enable ai-avatar-worker@maintenance
+systemctl enable ai-avatar-worker@webhooks
+systemctl enable ai-avatar-beat
+
+systemctl start ai-avatar-api
+systemctl start ai-avatar-frontend
+systemctl start ai-avatar-worker@default
+systemctl start ai-avatar-worker@avatar
+systemctl start ai-avatar-worker@video
+systemctl start ai-avatar-worker@billing
+systemctl start ai-avatar-worker@maintenance
+systemctl start ai-avatar-worker@webhooks
+systemctl start ai-avatar-beat
+
+Check:
+
+systemctl status ai-avatar-api --no-pager
+systemctl status ai-avatar-frontend --no-pager
+systemctl status ai-avatar-worker@default --no-pager
+systemctl status ai-avatar-worker@avatar --no-pager
+systemctl status ai-avatar-worker@video --no-pager
+systemctl status ai-avatar-worker@billing --no-pager
+systemctl status ai-avatar-worker@maintenance --no-pager
+systemctl status ai-avatar-worker@webhooks --no-pager
+systemctl status ai-avatar-beat --no-pager
+
+==================================================
+19. NGINX API CONFIG
+==================================================
+
+Create:
+
+nano /etc/nginx/sites-available/api-itsme-avatar.docufisc.de
+
+Content:
+
+server {
+    listen 80;
+    listen [::]:80;
+
+    server_name api-itsme-avatar.docufisc.de;
+
+    client_max_body_size 250m;
+
+    access_log /var/log/nginx/api-itsme-avatar.docufisc.de.access.log;
+    error_log /var/log/nginx/api-itsme-avatar.docufisc.de.error.log;
+
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_http_version 1.1;
+
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_connect_timeout 60;
+        proxy_send_timeout 300;
+        proxy_read_timeout 300;
+    }
+}
+
+Note:
+client_max_body_size 250m is a temporary protection. The better production fix is direct-to-Supabase upload instead of reading large files through FastAPI memory.
+
+==================================================
+20. NGINX FRONTEND CONFIG
+==================================================
+
+Create:
+
+nano /etc/nginx/sites-available/itsme-avatar.docufisc.de
+
+Content:
+
+server {
+    listen 80;
+    listen [::]:80;
+
+    server_name itsme-avatar.docufisc.de;
+
+    access_log /var/log/nginx/itsme-avatar.docufisc.de.access.log;
+    error_log /var/log/nginx/itsme-avatar.docufisc.de.error.log;
+
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_connect_timeout 60;
+        proxy_send_timeout 300;
+        proxy_read_timeout 300;
+    }
+}
+
+Enable both sites:
+
+ln -s /etc/nginx/sites-available/api-itsme-avatar.docufisc.de /etc/nginx/sites-enabled/api-itsme-avatar.docufisc.de
+ln -s /etc/nginx/sites-available/itsme-avatar.docufisc.de /etc/nginx/sites-enabled/itsme-avatar.docufisc.de
+
+Test and reload:
+
+nginx -t
+systemctl reload nginx
+
+Do not touch the existing docufisc.de Nginx config.
+
+==================================================
+21. HTTPS WITH LET’S ENCRYPT
+==================================================
+
+After DNS resolves and Nginx HTTP works:
+
+certbot --nginx -d itsme-avatar.docufisc.de -d api-itsme-avatar.docufisc.de
+
+Choose HTTP-to-HTTPS redirect.
+
+Verify renewal:
+
+certbot renew --dry-run
+
+Check:
+
+certbot certificates
+nginx -t
+systemctl reload nginx
+
+==================================================
+22. NGINX SECURITY HEADERS
+==================================================
+
+After Certbot creates HTTPS server blocks, add/confirm these headers where appropriate:
+
+add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+add_header X-Content-Type-Options "nosniff" always;
+add_header X-Frame-Options "DENY" always;
+add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+Also consider:
+
+add_header X-XSS-Protection "1; mode=block" always;
+
+Do not add a strict Content-Security-Policy unless the app’s scripts, APIs, media, blob usage, and external assets are known.
+
+Important:
+The app uses camera/microphone for onboarding, recording, or QR flows, so do not globally block camera/microphone with Permissions-Policy on those pages.
+
+==================================================
+23. STRIPE PRODUCTION CONFIG
+==================================================
+
+Production webhook URL:
+
+https://api-itsme-avatar.docufisc.de/api/v1/billing/webhook/stripe
+
+Set in backend.env:
+
+STRIPE_SECRET_KEY=<STRIPE_LIVE_SECRET_KEY>
+STRIPE_WEBHOOK_SECRET=<STRIPE_WEBHOOK_SIGNING_SECRET>
+STRIPE_STARTER_PRICE_ID=<LIVE_PRICE_ID>
+STRIPE_CREATOR_PRICE_ID=<LIVE_PRICE_ID>
+STRIPE_PRO_PRICE_ID=<LIVE_PRICE_ID>
+
+Restart:
+
+systemctl restart ai-avatar-api
+systemctl restart ai-avatar-worker@billing
+
+If Stripe is not ready, adjust startup checks before using APP_ENV=production.
+
+==================================================
+24. SMOKE TESTS
+==================================================
+
+From the server:
+
+curl -I http://itsme-avatar.docufisc.de
+curl -I https://itsme-avatar.docufisc.de
+curl -I http://api-itsme-avatar.docufisc.de
+curl -I https://api-itsme-avatar.docufisc.de
+
+API health:
+
+curl -i https://api-itsme-avatar.docufisc.de/api/v1/health
+curl -i https://api-itsme-avatar.docufisc.de/api/v1/ready
+
+Existing Docufisc app must still work:
+
+curl -I https://docufisc.de
+curl -I https://www.docufisc.de
+
+Expected:
+- HTTP redirects to HTTPS.
+- HTTPS has no SSL error.
+- API health and readiness return 200 OK.
+- docufisc.de and www.docufisc.de still work.
+
+Browser checks:
+
+https://itsme-avatar.docufisc.de
+https://itsme-avatar.docufisc.de/en/login
+https://itsme-avatar.docufisc.de/en/dashboard
+https://itsme-avatar.docufisc.de/en/dashboard/create-clone
+
+Full flow test:
+1. Signup/login.
+2. Create clone.
+3. Test webcam recording.
+4. Test phone QR flow.
+5. Upload audio and consent video.
+6. Confirm dataset validation queues.
+7. Confirm avatar job queues.
+8. Generate video after avatar is ready.
+9. Test templates/team/webhooks pages.
+10. Test Stripe only after live keys are configured.
+
+==================================================
+25. LOGS
+==================================================
+
+API:
+
+journalctl -u ai-avatar-api -f
+
+Frontend:
+
+journalctl -u ai-avatar-frontend -f
+
+Workers:
+
+journalctl -u ai-avatar-worker@default -f
+journalctl -u ai-avatar-worker@avatar -f
+journalctl -u ai-avatar-worker@video -f
+journalctl -u ai-avatar-worker@billing -f
+journalctl -u ai-avatar-worker@maintenance -f
+journalctl -u ai-avatar-worker@webhooks -f
+
+Celery Beat:
+
+journalctl -u ai-avatar-beat -f
+
+Nginx:
+
+tail -f /var/log/nginx/access.log
+tail -f /var/log/nginx/error.log
+tail -f /var/log/nginx/itsme-avatar.docufisc.de.access.log
+tail -f /var/log/nginx/itsme-avatar.docufisc.de.error.log
+tail -f /var/log/nginx/api-itsme-avatar.docufisc.de.access.log
+tail -f /var/log/nginx/api-itsme-avatar.docufisc.de.error.log
+
+==================================================
+26. DEPLOYMENT UPDATE PROCEDURE
+==================================================
+
+For every release:
+
+cd /opt/ai-avatar-pipeline
+
+If using Git:
+
+git pull
+
+If using zip upload:
+- Upload new zip.
+- Extract carefully.
+- Do not overwrite env files.
+- Reapply ownership.
+
+Set ownership:
+
+chown -R avatarapp:avatarapp /opt/ai-avatar-pipeline
+
+Backend update:
+
+cd /opt/ai-avatar-pipeline/backend
+.venv/bin/python -m pip install -r requirements.txt
+
+set -a
+. /etc/ai-avatar-pipeline/backend.env
+set +a
+
+.venv/bin/python -m alembic upgrade head
+
+Frontend update:
+
+cd /opt/ai-avatar-pipeline/frontend
+npm install
+npm run build
+
+Restart:
+
+systemctl restart ai-avatar-api
+systemctl restart ai-avatar-frontend
+systemctl restart ai-avatar-worker@default
+systemctl restart ai-avatar-worker@avatar
+systemctl restart ai-avatar-worker@video
+systemctl restart ai-avatar-worker@billing
+systemctl restart ai-avatar-worker@maintenance
+systemctl restart ai-avatar-worker@webhooks
+systemctl restart ai-avatar-beat
+
+Verify health checks again.
+
+==================================================
+27. ROLLBACK PLAN
+==================================================
+
+To disable the new SaaS without affecting Docufisc:
+
+rm /etc/nginx/sites-enabled/itsme-avatar.docufisc.de
+rm /etc/nginx/sites-enabled/api-itsme-avatar.docufisc.de
+nginx -t
+systemctl reload nginx
+
+Stop services:
+
+systemctl stop ai-avatar-api
+systemctl stop ai-avatar-frontend
+systemctl stop ai-avatar-worker@default
+systemctl stop ai-avatar-worker@avatar
+systemctl stop ai-avatar-worker@video
+systemctl stop ai-avatar-worker@billing
+systemctl stop ai-avatar-worker@maintenance
+systemctl stop ai-avatar-worker@webhooks
+systemctl stop ai-avatar-beat
+
+Disable services if needed:
+
+systemctl disable ai-avatar-api
+systemctl disable ai-avatar-frontend
+systemctl disable ai-avatar-worker@default
+systemctl disable ai-avatar-worker@avatar
+systemctl disable ai-avatar-worker@video
+systemctl disable ai-avatar-worker@billing
+systemctl disable ai-avatar-worker@maintenance
+systemctl disable ai-avatar-worker@webhooks
+systemctl disable ai-avatar-beat
+
+Restore Nginx backup if necessary:
+
+/etc/nginx.backup.<timestamp>
+
+==================================================
+28. PRODUCTION SECURITY REVIEW SUMMARY
+==================================================
+
+Production readiness status:
+
+Not ready for public production traffic until Critical and High issues are fixed.
+
+Critical issue:
+
+1. Uploads / DoS
+The signed upload endpoint reads full request bodies into backend memory before size enforcement. Current planned upload limits are very large, up to 8 GB video, 2 GB audio, and 500 MB consent video.
+
+Required fix:
+- Prefer direct browser-to-Supabase signed uploads.
+- Or stream uploads safely.
+- Enforce strict Nginx client_max_body_size.
+- Add worker timeouts and per-user quotas.
+
+High issues:
+
+2. Backend dependency vulnerabilities
+Audit found vulnerabilities in:
+- pip 25.3
+- python-dotenv 1.0.1
+- requests 2.32.3
+- starlette 0.38.6
+
+Required fix:
+- Upgrade at least to:
+  pip>=26.0
+  python-dotenv>=1.2.2
+  requests>=2.33.0
+  starlette>=0.47.2 through a compatible FastAPI version.
+- Rerun backend tests.
+
+3. Webhook SSRF risk
+User-created webhook URLs can be called by workers without SSRF protection.
+
+Required fix:
+- Require HTTPS.
+- Block localhost, private, link-local, reserved IP ranges, metadata endpoints, and internal admin endpoints.
+- Resolve DNS safely and re-check IP before connection.
+- Consider allowlists for high-risk deployments.
+
+4. Webhook signing secret design
+The app stores only sha256(secret), but dispatch signs with that hash as the HMAC key. Customers receive the original whsec_ secret, so verification may not match.
+
+Required fix:
+- Store signing secrets in a secrets manager or encrypted DB field.
+- Sign with the original secret.
+- Keep a separate hash only for lookup/display metadata.
+- Add verification tests.
+
+5. Frontend auth tokens in localStorage
+Access tokens are stored in localStorage, increasing account takeover risk if XSS occurs.
+
+Required fix:
+- Prefer HttpOnly, Secure, SameSite cookies with CSRF protection.
+- If bearer tokens remain temporarily, reduce TTL, enforce strict CSP, avoid third-party scripts, and add refresh/revocation strategy.
+
+Medium issues:
+
+6. Browser security headers
+No CSP and HSTS are missing or incomplete.
+
+Required fix:
+- Add HSTS.
+- Add CSP, starting with report-only if needed.
+- Include frame-ancestors 'none'.
+- Use tight connect-src.
+- Explicitly account for media/blob needs for recording.
+
+7. Permissions-Policy may block camera/microphone
+Current policy may disable camera and microphone globally.
+
+Required fix:
+- Allow camera/microphone only where needed.
+- Keep geolocation disabled.
+
+8. Production CORS/config
+Localhost/dev config must not be used in production.
+
+Required fix:
+- APP_ENV=production
+- FRONTEND_URL=https://itsme-avatar.docufisc.de
+- BACKEND_PUBLIC_URL=https://api-itsme-avatar.docufisc.de
+- CORS_ORIGINS=https://itsme-avatar.docufisc.de
+- No wildcard CORS.
+- No localhost in production CORS.
+
+9. Public API abuse risk
+Public script generation authenticates API keys but needs stronger per-key/user limits.
+
+Required fix:
+- Add per-API-key rate limits.
+- Add usage accounting.
+- Add quotas and audit logs.
+
+10. Metrics exposure
+Metrics endpoint is enabled by default and protected only if METRICS_TOKEN is configured.
+
+Required fix:
+- Set METRICS_ENABLED=false, or
+- Set strong METRICS_TOKEN and restrict access at Nginx/firewall/VPN.
+
+11. Error detail leakage
+Supabase provider errors may expose internal bucket/object/provider info to clients.
+
+Required fix:
+- Log provider details server-side.
+- Return generic client errors with request IDs.
+
+Low issues:
+
+12. Password policy
+Only length 8-72 is required.
+
+Recommended:
+- Add password strength checks.
+- Add breached-password screening.
+- Add slowdown/lockout for attack volume.
+
+13. Team duplicate UX
+DB uniqueness exists, but duplicate invites should return clean 409 instead of raw DB error.
+
+14. Webhook retry reliability
+Retry persistence is incomplete.
+
+Recommended:
+- Persist attempts, status, retry count, next retry time.
+- Add dead-letter behavior.
+
+Positive controls already found:
+- Backend API docs are disabled automatically in production.
+- Passwords are hashed with bcrypt via Passlib.
+- JWTs are signed and expire by default after 60 minutes.
+- Login/signup endpoints have rate limiting.
+- Dataset, avatar, and video resources use owner checks.
+- Team membership has unique constraint for team_id and user_id.
+- Stripe webhook verification uses HMAC comparison and timestamp tolerance.
+- Supabase service role key is only used server-side.
+- .env files are ignored by Git.
+- Frontend npm audit returned 0 vulnerabilities.
+
+==================================================
+29. PRODUCTION GO-LIVE CHECKLIST
+==================================================
+
+Before public launch:
+
+- Resolve Critical upload architecture issue.
+- Upgrade vulnerable backend dependencies.
+- Harden webhook SSRF protections.
+- Fix webhook signing secret storage/signing.
+- Move auth tokens out of localStorage or add strong compensating controls.
+- Add HSTS and CSP.
+- Fix Permissions-Policy for camera/microphone flows.
+- Set APP_ENV=production.
+- Set HTTPS-only FRONTEND_URL and BACKEND_PUBLIC_URL.
+- Set exact production CORS_ORIGINS.
+- Remove localhost from production CORS.
+- Rotate OpenAI, ElevenLabs, HeyGen, Supabase, JWT, Stripe, Redis, metrics, and internal tokens.
+- Use long random JWT_SECRET_KEY.
+- Decide Stripe launch status.
+- Set METRICS_ENABLED=false or protect metrics strongly.
+- Configure Nginx HTTPS.
+- Configure upload size limits.
+- Configure request timeouts.
+- Configure rate limiting.
+- Confirm Supabase bucket is private.
+- Confirm service role key is never exposed to frontend.
+- Run alembic upgrade head.
+- Confirm migration head is 0014_avatar_capture.
+- Run backend tests.
+- Run frontend lint/typecheck/tests/build if available.
+- Run npm audit.
+- Run pip-audit after dependency upgrades.
+- Run npm run build.
+- Confirm phone QR uses public HTTPS frontend URL.
+- Confirm API health and readiness are green.
+- Confirm all workers are running.
+- Confirm Nginx HTTPS works.
+- Confirm Stripe webhook receives events.
+- Confirm no secrets exist in repo files.
+
+==================================================
+30. PLACEHOLDERS TO REPLACE
+==================================================
+
+<REDIS_PASSWORD>
+<SUPABASE_DB_USER>
+<SUPABASE_DB_PASSWORD>
+<SUPABASE_DB_HOST>
+<SUPABASE_DB_NAME>
+<SUPABASE_URL>
+<SUPABASE_SERVICE_ROLE_KEY>
+<LONG_RANDOM_SECRET>
+<OPENAI_API_KEY>
+<ELEVENLABS_API_KEY>
+<HEYGEN_API_KEY>
+<STRIPE_SECRET_KEY>
+<STRIPE_WEBHOOK_SECRET>
+<STRIPE_STARTER_PRICE_ID>
+<STRIPE_CREATOR_PRICE_ID>
+<STRIPE_PRO_PRICE_ID>
+<LONG_RANDOM_METRICS_TOKEN>
+<LONG_RANDOM_INTERNAL_TOKEN>
+
+==================================================
+31. FINAL DELIVERABLE
+==================================================
+
+At the end, provide a clear summary with:
+
+- DNS records required/verified.
+- Files created.
+- Files modified.
+- Commands executed.
+- Services running.
+- Nginx configs created.
+- Certbot certificates created.
+- Final URLs:
+  https://itsme-avatar.docufisc.de
+  https://api-itsme-avatar.docufisc.de
+  https://docufisc.de
+- Verification results:
+  DNS
+  HTTPS
+  Nginx test
+  API health
+  App status
+  Existing Docufisc status
+- Security issues still blocking production.
+- Rollback plan.
+
+Final instruction:
+Do not guess destructively. Inspect first, back up before editing, make minimal changes, and keep the existing docufisc.de app untouched.

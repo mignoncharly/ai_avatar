@@ -1,0 +1,90 @@
+groups:
+  - name: ai-avatar-pipeline
+    rules:
+      - alert: AiAvatarApi5xxRateHigh
+        expr: sum(rate(ai_avatar_pipeline_responses_total{status_code=~"5.."}[5m])) > 0.05
+        for: 10m
+        labels:
+          severity: page
+        annotations:
+          summary: API 5xx rate is elevated
+          description: More than 0.05 5xx responses per second for 10 minutes.
+
+      - alert: AiAvatarRedisReadinessFailed
+        expr: ai_avatar_pipeline_readiness_check{check="redis"} == 0
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: Redis readiness check is failing
+
+      - alert: AiAvatarDatabaseReadinessFailed
+        expr: ai_avatar_pipeline_readiness_check{check="database"} == 0
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: Database readiness check is failing
+
+      - alert: AiAvatarProviderThrottling
+        expr: sum by (provider) (increase(ai_avatar_pipeline_events_total{event="provider_throttled"}[10m])) > 5
+        for: 5m
+        labels:
+          severity: warn
+        annotations:
+          summary: Provider throttling is occurring
+          description: Provider {{ $labels.provider }} exceeded configured rate limits repeatedly.
+
+      - alert: AiAvatarFailedJobs
+        expr: sum by (job_type, resource_type) (increase(ai_avatar_pipeline_events_total{event="job_failed"}[15m])) > 3
+        for: 5m
+        labels:
+          severity: warn
+        annotations:
+          summary: Worker jobs are failing
+          description: Job type {{ $labels.job_type }} for {{ $labels.resource_type }} failed repeatedly.
+
+      - alert: AiAvatarStripeWebhookFailures
+        expr: sum by (code) (increase(ai_avatar_pipeline_events_total{event="stripe_webhook_failure"}[10m])) > 2
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: Stripe webhook failures are elevated
+          description: Stripe webhook failure code {{ $labels.code }} is recurring.
+
+      - alert: AiAvatarStorageFailures
+        expr: sum by (status_code) (increase(ai_avatar_pipeline_events_total{event="storage_failure"}[10m])) > 3
+        for: 5m
+        labels:
+          severity: warn
+        annotations:
+          summary: Supabase storage failures are elevated
+          description: Storage status {{ $labels.status_code }} is recurring.
+
+      - alert: AiAvatarEmailDeliveryFailures
+        expr: sum by (provider, template) (increase(ai_avatar_pipeline_events_total{event="email_delivery_failure"}[10m])) > 1
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: Transactional email delivery is failing
+          description: Provider {{ $labels.provider }} failed to send {{ $labels.template }} emails.
+
+      - alert: AiAvatarCeleryQueueDepthHigh
+        expr: celery_queue_length{queue=~"default|avatar|voice|video|billing|maintenance|webhooks"} > 100
+        for: 15m
+        labels:
+          severity: warn
+        annotations:
+          summary: Celery queue depth is high
+          description: Queue {{ $labels.queue }} has more than 100 pending tasks.
+
+      - alert: AiAvatarWorkerCrashLoop
+        expr: increase(node_systemd_unit_state{name=~"ai-avatar-worker@.*",state="failed"}[10m]) > 0
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: Worker service is crash-looping or failed
+          description: Systemd unit {{ $labels.name }} entered failed state.

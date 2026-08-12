@@ -1,0 +1,479 @@
+reminder: which Kind of Content would you like to do? so that openai give the appropriate text to read for voice training
+
+You are a senior SaaS architect, backend engineer, AI workflow engineer, and product strategist.
+
+I want you to create a complete phased implementation plan for an AI Avatar Pipeline SaaS platform.
+
+The product is a web SaaS that allows users to:
+1. Sign up and log in.
+2. Upload video and audio datasets to create an AI avatar/clone.
+3. Validate the dataset quality before processing.
+4. Create a cloned voice using ElevenLabs.
+5. Create an avatar using HeyGen.
+6. Generate videos from a topic or a full script.
+7. Use OpenAI to generate scripts when the user provides only a topic.
+8. Generate voice audio with ElevenLabs.
+9. Generate avatar videos with HeyGen.
+10. Poll video generation status.
+11. Store uploaded datasets, generated audio, and final videos in S3.
+12. Track all jobs asynchronously with Celery and Redis.
+13. Store users, avatars, datasets, videos, jobs, usage logs, plans, credits, and billing status in PostgreSQL.
+14. Manage subscriptions, credit packs, upgrades, downgrades, and overage through Stripe.
+15. Provide a Next.js dashboard where users can create clones, manage avatars, generate videos, view history, preview videos, and download videos.
+
+Use this recommended stack:
+- Frontend: Next.js, React, TailwindCSS
+- Backend: Python, FastAPI
+- Async jobs: Celery
+- Queue/cache/rate limiting: Redis
+- Database: PostgreSQL
+- Storage: AWS S3
+- AI services: OpenAI, ElevenLabs, HeyGen
+- Billing: Stripe
+- Authentication: JWT with bcrypt password hashing
+
+Initial backend structure:
+
+ai-avatar-pipeline/
+│
+├── app/
+│   ├── main.py
+│   ├── config.py
+│   │
+│   ├── api/
+│   │   └── routes.py
+│   │
+│   ├── services/
+│   │   ├── llm_service.py
+│   │   ├── voice_service.py
+│   │   ├── video_service.py
+│   │   └── storage_service.py
+│   │
+│   ├── workers/
+│   │   └── tasks.py
+│   │
+│   └── utils/
+│       └── logger.py
+│
+├── data/
+│   ├── audio/
+│   └── video/
+│
+├── .env
+├── requirements.txt
+└── run.py
+
+Initial dependencies:
+- fastapi
+- uvicorn
+- requests
+- python-dotenv
+- celery
+- redis
+- boto3
+
+Later dependencies should include:
+- sqlalchemy
+- alembic
+- psycopg2-binary
+- python-jose
+- passlib[bcrypt]
+- stripe
+- pydantic
+- ffmpeg-python
+- opencv-python
+
+Environment variables should include:
+- OPENAI_API_KEY
+- ELEVENLABS_API_KEY
+- HEYGEN_API_KEY
+- REDIS_URL
+- S3_BUCKET
+- AWS_ACCESS_KEY
+- AWS_SECRET_KEY
+- DATABASE_URL
+- JWT_SECRET_KEY
+- STRIPE_SECRET_KEY
+- STRIPE_WEBHOOK_SECRET
+- FRONTEND_URL
+
+Core backend services:
+1. LLM service:
+   - Generate natural scripts from topics using OpenAI.
+   - Also support direct user-provided scripts.
+   - Later support templates and multilingual scripts.
+
+2. Voice service:
+   - Use ElevenLabs to generate voice audio from text.
+   - Support custom cloned voices.
+   - Save generated audio to S3.
+   - Track credits used.
+
+3. Video service:
+   - Use HeyGen to generate avatar videos.
+   - Send avatar_id and voice audio URL.
+   - Poll video status.
+   - Download/store final video in S3.
+   - Update video status in PostgreSQL.
+
+4. Storage service:
+   - Upload audio, video, and dataset files to S3.
+   - Organize storage by user_id:
+     user/{user_id}/avatars/
+     user/{user_id}/videos/
+     user/{user_id}/audio/
+
+5. Worker service:
+   - Use Celery and Redis.
+   - Separate long-running tasks into jobs:
+     generate_voice
+     generate_avatar
+     generate_video
+   - Later split into dedicated workers:
+     worker-voice
+     worker-video
+     worker-avatar
+
+Database schema must include:
+
+users:
+- id PK
+- email
+- password_hash
+- plan
+- credits_balance
+- created_at
+
+avatars:
+- id PK
+- user_id FK
+- name
+- heygen_avatar_id
+- elevenlabs_voice_id
+- status: processing, ready, failed
+- created_at
+
+datasets:
+- id PK
+- user_id FK
+- video_url
+- audio_url
+- created_at
+
+videos:
+- id PK
+- user_id FK
+- avatar_id FK
+- script
+- video_url
+- status: processing, done, failed
+- credits_used
+- created_at
+
+jobs:
+- id PK
+- type: avatar, video, voice
+- status
+- payload JSON
+- result JSON
+- created_at
+
+usage_logs:
+- id PK
+- user_id FK
+- action
+- credits_used
+- timestamp
+
+Authentication requirements:
+- Signup
+- Login
+- JWT token
+- Password hashing with bcrypt
+- Token expiration
+- HTTPS required in production
+- Every protected route must verify the authenticated user.
+- Every resource must be isolated by user_id.
+- If request.user_id does not match resource.user_id, reject the request as unauthorized.
+
+Avatar creation flow:
+upload dataset
+↓
+validate dataset quality
+↓
+store files in S3
+↓
+call ElevenLabs to create voice_id
+↓
+call HeyGen to create avatar_id
+↓
+save avatar in PostgreSQL
+↓
+update avatar status
+
+Video generation flow:
+topic or script
+↓
+generate script with OpenAI if needed
+↓
+check credits
+↓
+generate voice with ElevenLabs
+↓
+store audio in S3
+↓
+generate video with HeyGen
+↓
+poll HeyGen status
+↓
+download/store final video in S3
+↓
+update video status in PostgreSQL
+↓
+log usage
+↓
+return final video result
+
+Dataset validation requirements:
+
+Video checks:
+- Minimum 1080p resolution
+- Recommended duration: 20–40 minutes
+- Neutral background
+- Good front-facing lighting
+- No strong shadows
+- Head and shoulders framing
+- No reflective glasses
+- No visual noise
+- Face detection using OpenCV
+- Duration and resolution checks using FFmpeg
+
+Audio checks:
+- Duration: 10–30 minutes
+- Quiet environment
+- No echo
+- Natural voice
+- Variation in emotion, speed, and tone
+- Check sound level and noise level
+
+If the dataset is bad, show:
+"Your dataset does not meet the required criteria."
+
+Frontend dashboard pages:
+
+1. Main dashboard:
+- Create a clone
+- My avatars
+- Generate a video
+- History
+- Show plan, credits, recent jobs, video count, avatar count
+
+2. Create My Clone page:
+- Upload video
+- Upload audio
+- Clone name
+- Create button
+- Required dataset quality guidance
+- Message: "The better your data quality, the more realistic your clone will be."
+
+3. My Clones page:
+- List avatars
+- Show status: processing, ready, failed
+- Show avatar name
+- Show creation date
+- Use button
+
+4. Generate Video page:
+- Text field for topic or full script
+- Avatar selector
+- Generate button
+- Optional language selector
+- Optional script template selector
+- Show progress states
+
+5. History page:
+- List generated videos
+- Preview
+- Status
+- Avatar used
+- Creation date
+- Download button
+- Credits used
+
+UX requirements:
+- Upload progress bar
+- Status messages:
+  - uploading
+  - analyzing dataset
+  - creating voice
+  - creating avatar
+  - generating script
+  - generating voice
+  - generating video
+  - processing final video
+  - ready
+  - done
+  - failed
+- Clear error messages
+- Retry option on failure
+- Remaining credits display
+- Plan limit warnings
+
+SaaS pricing model:
+
+Starter — 19€/month:
+- 10 videos/month
+- 10 minutes audio/month
+- 1 avatar
+- 720p
+- light watermark
+- Target: beginner TikTok creators
+
+Creator — 49€/month:
+- 40 videos/month
+- 60 minutes voice
+- 3 avatars
+- 1080p HD
+- priority generation
+- Target: serious creators and small businesses
+- Best-seller plan
+
+Pro — 99€/month:
+- 120 videos/month
+- 3 hours voice
+- 10 avatars
+- multilingual support
+- API access
+- no watermark
+- Target: agencies and SaaS users
+
+Enterprise — 299€+/month:
+- unlimited usage with fair use
+- SLA and API priority
+- team accounts
+- custom avatar training
+- dedicated support
+- Target: businesses and media companies
+
+Credit model:
+- 1 video = 3–10 credits or -5 to -10 credits
+- 1 minute voice = 1 credit
+- avatar training = 20–50 credits or around -30 credits
+- 10€ = 50 credits
+- 25€ = 150 credits
+
+Billing requirements:
+- Use Stripe subscriptions for Starter, Creator, and Pro.
+- Use Stripe Checkout for plan subscriptions.
+- Use Stripe Checkout or payment links for credit packs.
+- Use Stripe webhooks to update subscription status and credits.
+- Support upgrades, downgrades, overage, and credit purchases.
+- Verify Stripe webhook signatures in production.
+
+Rate limiting:
+- Starter: 1 request/second
+- Creator: 5 requests/second
+- Pro: 20 requests/second
+- Use Redis counters.
+
+Scalable architecture:
+Frontend: Next.js
+↓
+API Gateway: FastAPI
+↓
+Auth Layer: JWT
+↓
+Core logical services:
+- Auth
+- Users
+- Billing
+- Voice
+- Video
+- Orchestrator
+↓
+Queue: Redis
+↓
+Workers: Celery
+↓
+Storage: S3
+↓
+Database: PostgreSQL
+
+Initial scaling strategy without Kubernetes:
+- 1 FastAPI API server
+- 1 Redis instance
+- 1 PostgreSQL database
+- N Celery workers
+- S3 storage
+- Scale horizontally by adding more workers
+- Keep API stateless
+- Use queues to decouple long-running work
+- Add DB indexes
+- Store files in S3, not local disk
+
+Future microservices architecture:
+API Gateway
+|
+Auth Service
+Users Service
+Billing Service
+Video Service
+Voice Service
+Orchestrator
+
+Responsibilities:
+- Auth Service: login, JWT, permissions
+- User Service: profiles, avatars, usage
+- Billing Service: Stripe, credits, subscriptions
+- Video Service: HeyGen, video queue, storage
+- Voice Service: ElevenLabs, voice generation
+- Orchestrator: receive jobs, dispatch to services, combine outputs, update DB, handle retries
+
+Now create a complete implementation plan with phases.
+
+Important instructions:
+- Do not create a vague MVP.
+- The MVP must be complete enough to be usable, secure, and production-oriented.
+- Avoid placeholders, TODOs, and incomplete logic.
+- For each phase, provide:
+  1. Goal
+  2. Features to implement
+  3. Backend tasks
+  4. Frontend tasks
+  5. Database changes
+  6. API endpoints
+  7. Worker/background jobs
+  8. External integrations
+  9. Security requirements
+  10. Testing requirements
+  11. Acceptance criteria
+  12. Files/folders to create or update
+
+The phases should include at least:
+Phase 0: Project setup and architecture foundation
+Phase 1: Authentication, users, database, and base dashboard
+Phase 2: Storage, uploads, and dataset validation
+Phase 3: Avatar/clone creation pipeline
+Phase 4: Video generation pipeline
+Phase 5: Jobs, polling, history, and user-facing status
+Phase 6: Stripe subscriptions and credits
+Phase 7: Rate limiting, user isolation, security hardening
+Phase 8: Production deployment
+Phase 9: Scaling workers and service separation
+Phase 10: Advanced SaaS features such as multilingual scripts, templates, public API, teams, and enterprise features
+
+Also include:
+- Recommended final folder structure for backend and frontend.
+- Detailed API design.
+- Detailed database schema.
+- Celery task design.
+- Error-handling strategy.
+- Retry strategy.
+- Logging strategy.
+- Credit deduction strategy.
+- Stripe webhook strategy.
+- S3 file organization strategy.
+- Dataset validation strategy.
+- Testing strategy.
+- Deployment strategy.
+- A final checklist to verify that the product is ready for production.

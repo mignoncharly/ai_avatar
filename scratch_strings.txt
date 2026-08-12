@@ -1,0 +1,1716 @@
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
+
+import { CreditPacks } from "@/components/billing/CreditPacks";
+import { PricingCards } from "@/components/billing/PricingCards";
+import { ApiError, apiFetch, authHeaders } from "@/lib/api";
+import { clearAuthSession, getStoredToken } from "@/lib/auth";
+import type {
+  BillingSummary,
+  CheckoutSessionResponse,
+  CustomerPortalResponse,
+  PlanRead,
+} from "@/types/api";
+
+export default function BillingPage() {
+  const router = useRouter();
+  const [plans, setPlans] = useState<PlanRead[]>([]);
+  const [summary, setSummary] = useState<BillingSummary | null>(null);
+  const [checkoutStatus, setCheckoutStatus] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [isLoading, setIsLoading] = useState(true);
+  const [isRedirecting, setIsRedirecting] = useState(false);
+
+  const loadBilling = useCallback(async () => {
+    const token = getStoredToken();
+    if (!token) {
+      router.push("/login");
+      return;
+    }
+
+    try {
+      setIsLoading(true);
+      const [planList, billingSummary] = await Promise.all([
+        apiFetch<PlanRead[]>("/api/v1/billing/plans"),
+        apiFetch<BillingSummary>("/api/v1/billing/summary", {
+          headers: authHeaders(token),
+        }),
+      ]);
+      setPlans(planList);
+      setSummary(billingSummary);
+      setError(null);
+    } catch (caughtError) {
+      if (caughtError instanceof ApiError && caughtError.status === 401) {
+        clearAuthSession();
+        router.push("/login");
+        return;
+      }
+      setError(caughtError instanceof Error ? caughtError.message : "Unable to load billing.");
+    } finally {
+      setIsLoading(false);
+    }
+  }, [router]);
+
+  useEffect(() => {
+    const timeout = window.setTimeout(() => {
+      setCheckoutStatus(new URLSearchParams(window.location.search).get("status"));
+      void loadBilling();
+    }, 0);
+    return () => window.clearTimeout(timeout);
+  }, [loadBilling]);
+
+  async function startSubscriptionCheckout(planCode: string) {
+    await redirectToCheckout("/api/v1/billing/checkout/subscription", { plan_code: planCode });
+  }
+
+  async function startCreditCheckout(packCode: string) {
+    await redirectToCheckout("/api/v1/billing/checkout/credits", { pack_code: packCode });
+  }
+
+  async function openCustomerPortal() {
+    const token = getStoredToken();
+    if (!token) {
+      router.push("/login");
+      return;
+    }
+
+    try {
+      setIsRedirecting(true);
+      const response = await apiFetch<CustomerPortalResponse>("/api/v1/billing/customer-portal", {
+        method: "POST",
+        headers: authHeaders(token),
+      });
+      window.location.href = response.portal_url;
+    } catch (caughtError) {
+      setError(caughtError instanceof Error ? caughtError.message : "Unable to open customer portal.");
+      setIsRedirecting(false);
+    }
+  }
+
+  async function redirectToCheckout(path: string, body: Record<string, string>) {
+    const token = getStoredToken();
+    if (!token) {
+      router.push("/login");
+      return;
+    }
+
+    try {
+      setIsRedirecting(true);
+      const response = await apiFetch<CheckoutSessionResponse>(path, {
+        method: "POST",
+        headers: authHeaders(token),
+        body: JSON.stringify(body),
+      });
+      window.location.href = response.checkout_url;
+    } catch (caughtError) {
+      setError(caughtError instanceof Error ? caughtError.message : "Checkout could not be started.");
+      setIsRedirecting(false);
+    }
+  }
+
+  return (
+    <main className="space-y-8">
+      <section className="rounded-3xl border border-slate-200 bg-white/80 p-8 shadow-sm">
+        <p className="text-sm font-semibold uppercase tracking-[0.3em] text-teal-700">Billing</p>
+        <div className="mt-3 flex flex-col gap-5 lg:flex-row lg:items-end lg:justify-between">
+          <div>
+            <h1 className="text-4xl font-black text-slate-950">Plans, credits, and Stripe billing.</h1>
+            <p className="mt-3 max-w-2xl text-slate-600">
+              Subscribe to a plan, buy overage credits, and audit credit balance changes from the ledger.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={isRedirecting || !summary?.stripe_customer_id}
+            onClick={() => void openCustomerPortal()}
+            className="rounded-full border border-slate-300 px-5 py-3 text-sm font-bold text-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            Manage subscription
+          </button>
+        </div>
+      </section>
+
+      {checkoutStatus === "success" ? (
+        <section className="rounded-3xl border border-teal-100 bg-teal-50 p-5 font-semibold text-teal-800">
+          Checkout completed. Billing state updates after Stripe sends the webhook.
+        </section>
+      ) : null}
+
+      {checkoutStatus === "cancelled" ? (
+        <section className="rounded-3xl border border-amber-100 bg-amber-50 p-5 font-semibold text-amber-800">
+          Checkout was cancelled. No changes were made.
+        </section>
+      ) : null}
+
+      {error ? (
+        <section className="rounded-3xl border border-red-100 bg-red-50 p-5 font-semibold text-red-700">
+          {error}
+        </section>
+      ) : null}
+
+      <section className="grid gap-4 md:grid-cols-4">
+        <BillingMetric label="Current plan" value={summary?.plan ?? "Loading"} />
+        <BillingMetric label="Subscription" value={summary?.subscription_status ?? "Loading"} />
+        <BillingMetric label="Credits" value={String(summary?.credits_balance ?? 0)} />
+        <BillingMetric label="Monthly allowance" value={String(summary?.monthly_credit_allowance ?? 0)} />
+      </section>
+
+      <PlanWarnings summary={summary} />
+
+      <section>
+        <h2 className="mb-4 text-2xl font-black text-slate-950">Subscriptions</h2>
+        <PricingCards
+          plans={plans}
+          currentPlan={summary?.plan ?? "free"}
+          isLoading={isLoading || isRedirecting}
+          onSubscribe={(planCode) => void startSubscriptionCheckout(planCode)}
+        />
+      </section>
+
+      <section>
+        <h2 className="mb-4 text-2xl font-black text-slate-950">Credit packs</h2>
+        <CreditPacks
+          isLoading={isLoading || isRedirecting}
+          onBuy={(packCode) => void startCreditCheckout(packCode)}
+        />
+      </section>
+
+      <section className="rounded-3xl border border-slate-200 bg-white/85 p-6 shadow-sm">
+        <p className="text-sm font-semibold uppercase tracking-[0.3em] text-teal-700">Ledger</p>
+        <h2 className="mt-2 text-2xl font-black text-slate-950">Credit transactions</h2>
+        <div className="mt-5 space-y-3">
+          {summary?.credit_transactions.length ? (
+            summary.credit_transactions.map((transaction) => (
+              <article
+                key={transaction.id}
+                className="flex flex-col gap-3 rounded-2xl border border-slate-100 bg-slate-50/80 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div>
+                  <p className="font-black text-slate-950">
+                    {transaction.amount > 0 ? "+" : ""}
+                    {transaction.amount} credits
+                  </p>
+                  <p className="mt-1 text-sm text-slate-500">
+                    {transaction.source} · {new Date(transaction.created_at).toLocaleString()}
+                  </p>
+                </div>
+                <p className="text-sm font-bold text-slate-600">
+                  Balance after: {transaction.balance_after}
+                </p>
+              </article>
+            ))
+          ) : (
+            <p className="rounded-2xl border border-dashed border-slate-300 bg-white/60 px-4 py-8 text-center text-sm font-semibold text-slate-500">
+              No credit transactions yet.
+            </p>
+          )}
+        </div>
+      </section>
+    </main>
+  );
+}
+
+function BillingMetric({ label, value }: { label: string; value: string }) {
+  return (
+    <article className="rounded-3xl border border-slate-200 bg-white/80 p-5 shadow-sm">
+      <p className="text-sm font-semibold uppercase tracking-[0.2em] text-slate-500">{label}</p>
+      <p className="mt-3 text-2xl font-black text-slate-950">{value}</p>
+    </article>
+  );
+}
+
+function PlanWarnings({ summary }: { summary: BillingSummary | null }) {
+  if (!summary) {
+    return null;
+  }
+
+  const warnings = [];
+  if (summary.credits_balance < 10) {
+    warnings.push("Credit balance is low. Buy a credit pack before generating longer videos.");
+  }
+  if (summary.current_plan?.watermark_enabled) {
+    warnings.push("Your current plan keeps watermarks enabled. Upgrade to Creator or Pro to remove them.");
+  }
+  if (summary.subscription_status !== "active" && summary.plan !== "free") {
+    warnings.push("Subscription is not active. Stripe webhook reconciliation may still be pending.");
+  }
+
+  if (warnings.length === 0) {
+    return null;
+  }
+
+  return (
+    <section className="rounded-3xl border border-amber-100 bg-amber-50 p-5 text-sm font-semibold text-amber-800">
+      {warnings.map((warning) => (
+        <p key={warning}>{warning}</p>
+      ))}
+    </section>
+  );
+}
+"use client";
+
+import { Fragment, useCallback, useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
+
+import { formatJobType, JobStatus } from "@/components/jobs/RecentJobs";
+import { ApiError, apiFetch, authHeaders } from "@/lib/api";
+import { clearAuthSession, getStoredToken } from "@/lib/auth";
+import type { BillingSummary, DownloadUrlResponse, JobEventRead, JobRead, VideoRead } from "@/types/api";
+
+const VIDEO_PAGE_SIZE = 20;
+const VIDEO_STATUSES = ["all", "processing", "done", "failed"] as const;
+
+export default function HistoryPage() {
+  const router = useRouter();
+  const [videos, setVideos] = useState<VideoRead[]>([]);
+  const [jobs, setJobs] = useState<JobRead[]>([]);
+  const [jobEvents, setJobEvents] = useState<Record<string, JobEventRead[]>>({});
+  const [plan, setPlan] = useState("free");
+  const [previewUrls, setPreviewUrls] = useState<Record<string, string>>({});
+  const [statusFilter, setStatusFilter] = useState<(typeof VIDEO_STATUSES)[number]>("all");
+  const [error, setError] = useState<string | null>(null);
+  const [isLoading, setIsLoading] = useState(true);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+
+  const loadHistory = useCallback(async () => {
+    const token = getStoredToken();
+    if (!token) {
+      router.push("/login");
+      return;
+    }
+
+    try {
+      const [videoHistory, jobHistory, billingSummary] = await Promise.all([
+        apiFetch<VideoRead[]>(buildVideoHistoryPath(statusFilter, 0), {
+          headers: authHeaders(token),
+        }),
+        apiFetch<JobRead[]>("/api/v1/jobs", {
+          headers: authHeaders(token),
+        }),
+        apiFetch<BillingSummary>("/api/v1/billing/summary", {
+          headers: authHeaders(token),
+        }),
+      ]);
+      setVideos(videoHistory);
+      setJobs(jobHistory);
+      setPlan(billingSummary.plan);
+      setError(null);
+    } catch (caughtError) {
+      if (caughtError instanceof ApiError && caughtError.status === 401) {
+        clearAuthSession();
+        router.push("/login");
+        return;
+      }
+      setError(caughtError instanceof Error ? caughtError.message : "Unable to load history.");
+    } finally {
+      setIsLoading(false);
+    }
+  }, [router, statusFilter]);
+
+  useEffect(() => {
+    const initialLoad = window.setTimeout(() => void loadHistory(), 0);
+    const interval = window.setInterval(() => void loadHistory(), 7000);
+    return () => {
+      window.clearTimeout(initialLoad);
+      window.clearInterval(interval);
+    };
+  }, [loadHistory]);
+
+  async function downloadVideo(videoId: string) {
+    const result = await getVideoDownloadUrl(videoId);
+    if (result) {
+      window.open(result.download_url, "_blank", "noopener,noreferrer");
+    }
+  }
+
+  async function previewVideo(videoId: string) {
+    if (previewUrls[videoId]) {
+      return;
+    }
+
+    const result = await getVideoDownloadUrl(videoId);
+    if (result) {
+      setPreviewUrls((current) => ({ ...current, [videoId]: result.download_url }));
+    }
+  }
+
+  async function getVideoDownloadUrl(videoId: string): Promise<DownloadUrlResponse | null> {
+    const token = getStoredToken();
+    if (!token) {
+      router.push("/login");
+      return null;
+    }
+
+    try {
+      return await apiFetch<DownloadUrlResponse>(`/api/v1/videos/${videoId}/download-url`, {
+        headers: authHeaders(token),
+      });
+    } catch (caughtError) {
+      setError(caughtError instanceof Error ? caughtError.message : "Download URL failed.");
+      return null;
+    }
+  }
+
+  async function retryJob(jobId: string) {
+    const token = getStoredToken();
+    if (!token) {
+      router.push("/login");
+      return;
+    }
+
+    try {
+      const job = await apiFetch<JobRead>(`/api/v1/jobs/${jobId}/retry`, {
+        method: "POST",
+        headers: authHeaders(token),
+      });
+      setJobs((current) => current.map((currentJob) => (currentJob.id === job.id ? job : currentJob)));
+      setError(null);
+    } catch (caughtError) {
+      setError(caughtError instanceof Error ? caughtError.message : "Retry failed.");
+    }
+  }
+
+  async function toggleJobEvents(jobId: string) {
+    if (jobEvents[jobId]) {
+      setJobEvents((current) => {
+        const next = { ...current };
+        delete next[jobId];
+        return next;
+      });
+      return;
+    }
+
+    const token = getStoredToken();
+    if (!token) {
+      router.push("/login");
+      return;
+    }
+
+    try {
+      const events = await apiFetch<JobEventRead[]>(`/api/v1/jobs/${jobId}/events`, {
+        headers: authHeaders(token),
+      });
+      setJobEvents((current) => ({ ...current, [jobId]: events }));
+      setError(null);
+    } catch (caughtError) {
+      setError(caughtError instanceof Error ? caughtError.message : "Unable to load job events.");
+    }
+  }
+
+  async function loadMoreVideos() {
+    const token = getStoredToken();
+    if (!token) {
+      router.push("/login");
+      return;
+    }
+
+    try {
+      setIsLoadingMore(true);
+      const nextVideos = await apiFetch<VideoRead[]>(
+        buildVideoHistoryPath(statusFilter, videos.length),
+        {
+          headers: authHeaders(token),
+        },
+      );
+      setVideos((current) => [...current, ...nextVideos]);
+      setError(null);
+    } catch (caughtError) {
+      setError(caughtError instanceof Error ? caughtError.message : "Unable to load more videos.");
+    } finally {
+      setIsLoadingMore(false);
+    }
+  }
+
+  return (
+    <main className="space-y-6">
+      <section className="rounded-3xl border border-slate-200 bg-white/80 p-8 shadow-sm">
+        <p className="text-sm font-semibold uppercase tracking-[0.3em] text-teal-700">History</p>
+        <h1 className="mt-3 text-4xl font-black text-slate-950">
+          Generated videos and pipeline jobs.
+        </h1>
+        <p className="mt-3 max-w-2xl text-slate-600">
+          This view polls active work, exposes failed job retries, and generates short-lived download
+          links for completed videos.
+        </p>
+      </section>
+
+      {error ? (
+        <section className="rounded-3xl border border-red-100 bg-red-50 p-5 font-semibold text-red-700">
+          {error}
+        </section>
+      ) : null}
+
+      <section className="rounded-3xl border border-slate-200 bg-white/85 p-6 shadow-sm">
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+          <div>
+            <p className="text-sm font-semibold uppercase tracking-[0.3em] text-teal-700">Videos</p>
+            <h2 className="mt-2 text-2xl font-black text-slate-950">Video history</h2>
+          </div>
+          <div className="flex flex-wrap gap-3">
+            <select
+              value={statusFilter}
+              onChange={(event) => setStatusFilter(event.target.value as typeof statusFilter)}
+              className="rounded-full border border-slate-300 bg-white px-5 py-3 text-sm font-bold text-slate-700 outline-none ring-teal-600 focus:ring-2"
+            >
+              {VIDEO_STATUSES.map((status) => (
+                <option key={status} value={status}>
+                  {status === "all" ? "All statuses" : status}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={() => void loadHistory()}
+              className="rounded-full border border-slate-300 px-5 py-3 text-sm font-bold text-slate-700"
+            >
+              Refresh
+            </button>
+          </div>
+        </div>
+
+        <div className="mt-5 overflow-hidden rounded-2xl border border-slate-100">
+          {isLoading && videos.length === 0 ? (
+            <HistoryEmptyState message="Loading videos..." />
+          ) : videos.length === 0 ? (
+            <HistoryEmptyState message="No generated videos yet." />
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="min-w-full divide-y divide-slate-100 text-left text-sm">
+                <thead className="bg-slate-50 text-xs font-black uppercase tracking-[0.2em] text-slate-500">
+                  <tr>
+                    <th className="px-4 py-3">Created</th>
+                    <th className="px-4 py-3">Status</th>
+                    <th className="px-4 py-3">Credits</th>
+                    <th className="px-4 py-3">Provider</th>
+                    <th className="px-4 py-3">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 bg-white">
+                  {videos.map((video) => (
+                    <Fragment key={video.id}>
+                      <tr>
+                        <td className="px-4 py-4 text-slate-600">
+                          {new Date(video.created_at).toLocaleString()}
+                        </td>
+                        <td className="px-4 py-4">
+                          <VideoStatus status={video.status} />
+                          {video.failure_reason ? (
+                            <p className="mt-2 max-w-xs text-xs font-semibold text-red-600">
+                              {video.failure_reason}
+                            </p>
+                          ) : null}
+                        </td>
+                        <td className="px-4 py-4 font-bold text-slate-700">{video.credits_used}</td>
+                        <td className="px-4 py-4 font-mono text-xs text-slate-500">
+                          {video.heygen_video_id ?? "pending"}
+                        </td>
+                        <td className="px-4 py-4">
+                          <div className="flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              disabled={video.status !== "done"}
+                              onClick={() => void previewVideo(video.id)}
+                              className="rounded-full border border-slate-300 px-4 py-2 text-xs font-bold text-slate-700 disabled:cursor-not-allowed disabled:border-slate-200 disabled:text-slate-400"
+                            >
+                              Preview
+                            </button>
+                            <button
+                              type="button"
+                              disabled={video.status !== "done"}
+                              onClick={() => void downloadVideo(video.id)}
+                              className="rounded-full bg-slate-950 px-4 py-2 text-xs font-bold text-white disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500"
+                            >
+                              Download
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                      {previewUrls[video.id] ? (
+                        <tr>
+                          <td colSpan={5} className="bg-slate-50 px-4 py-4">
+                            <video
+                              controls
+                              src={previewUrls[video.id]}
+                              className="aspect-video w-full max-w-2xl rounded-2xl bg-slate-950"
+                            />
+                          </td>
+                        </tr>
+                      ) : null}
+                    </Fragment>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+
+        {videos.length >= VIDEO_PAGE_SIZE ? (
+          <button
+            type="button"
+            disabled={isLoadingMore}
+            onClick={() => void loadMoreVideos()}
+            className="mt-5 rounded-full border border-slate-300 px-5 py-3 text-sm font-bold text-slate-700 disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            {isLoadingMore ? "Loading..." : "Load more"}
+          </button>
+        ) : null}
+      </section>
+
+      <section className="rounded-3xl border border-slate-200 bg-white/85 p-6 shadow-sm">
+        <p className="text-sm font-semibold uppercase tracking-[0.3em] text-teal-700">Jobs</p>
+        <h2 className="mt-2 text-2xl font-black text-slate-950">Pipeline queue</h2>
+
+        <div className="mt-5 grid gap-3">
+          {isLoading && jobs.length === 0 ? (
+            <HistoryEmptyState message="Loading jobs..." />
+          ) : jobs.length === 0 ? (
+            <HistoryEmptyState message="No jobs yet." />
+          ) : (
+            jobs.map((job) => (
+              <article
+                key={job.id}
+                className="rounded-2xl border border-slate-100 bg-slate-50/80 p-4"
+              >
+                <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <h3 className="text-lg font-black text-slate-950">{formatJobType(job.type)}</h3>
+                      <JobStatus status={job.status} />
+                    </div>
+                    <p className="mt-2 text-sm text-slate-500">
+                      {job.progress_step ?? "waiting"} - {new Date(job.created_at).toLocaleString()}
+                    </p>
+                    <p className="mt-2 text-sm font-semibold text-slate-600">
+                      Estimated wait: {estimatedWait(job)} - {priorityLabel(plan)}
+                    </p>
+                    <p className="mt-2 font-mono text-xs text-slate-400">{job.id}</p>
+                    {job.failure_reason ? (
+                      <p className="mt-3 rounded-2xl bg-red-50 px-4 py-3 text-sm font-semibold text-red-700">
+                        {job.failure_reason}
+                      </p>
+                    ) : null}
+                    {jobEvents[job.id] ? (
+                      <ol className="mt-4 space-y-2 border-l-2 border-slate-200 pl-4">
+                        {jobEvents[job.id].map((event) => (
+                          <li key={event.id}>
+                            <p className="text-sm font-black text-slate-800">{formatJobType(event.event_type)}</p>
+                            <p className="text-xs text-slate-500">
+                              {event.message ?? "event"} - {new Date(event.created_at).toLocaleString()}
+                            </p>
+                          </li>
+                        ))}
+                      </ol>
+                    ) : null}
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void toggleJobEvents(job.id)}
+                      className="rounded-full border border-slate-300 px-5 py-3 text-sm font-bold text-slate-700"
+                    >
+                      {jobEvents[job.id] ? "Hide events" : "Timeline"}
+                    </button>
+                    {job.status === "failed" ? (
+                      <button
+                        type="button"
+                        onClick={() => void retryJob(job.id)}
+                        className="rounded-full border border-slate-300 px-5 py-3 text-sm font-bold text-slate-700"
+                      >
+                        Retry
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              </article>
+            ))
+          )}
+        </div>
+      </section>
+    </main>
+  );
+}
+
+function HistoryEmptyState({ message }: { message: string }) {
+  return (
+    <div className="rounded-2xl border border-dashed border-slate-300 bg-white/60 px-4 py-8 text-center text-sm font-semibold text-slate-500">
+      {message}
+    </div>
+  );
+}
+
+function VideoStatus({ status }: { status: string }) {
+  const tone =
+    status === "done"
+      ? "bg-teal-50 text-teal-700"
+      : status === "failed"
+        ? "bg-red-50 text-red-700"
+        : "bg-amber-50 text-amber-700";
+
+  return <span className={`rounded-full px-3 py-1 text-xs font-black uppercase ${tone}`}>{status}</span>;
+}
+
+function buildVideoHistoryPath(status: string, offset: number) {
+  const params = new URLSearchParams({
+    limit: String(VIDEO_PAGE_SIZE),
+    offset: String(offset),
+  });
+  if (status !== "all") {
+    params.set("status", status);
+  }
+  return `/api/v1/history/videos?${params.toString()}`;
+}
+
+function estimatedWait(job: JobRead) {
+  if (job.status === "succeeded" || job.status === "failed") {
+    return "complete";
+  }
+  if (job.type === "video") {
+    return "5-15 min";
+  }
+  if (job.type === "avatar") {
+    return "10-30 min";
+  }
+  return "under 2 min";
+}
+
+function priorityLabel(plan: string) {
+  return plan === "pro" ? "priority queue" : "standard queue";
+}
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+
+import { ApiError, apiFetch, authHeaders } from "@/lib/api";
+import { clearAuthSession, getStoredToken } from "@/lib/auth";
+import type { AvatarQueuedResponse, AvatarRead } from "@/types/api";
+
+export default function ClonesPage() {
+  const router = useRouter();
+  const [avatars, setAvatars] = useState<AvatarRead[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [isLoading, setIsLoading] = useState(true);
+
+  const loadAvatars = useCallback(async () => {
+    const token = getStoredToken();
+    if (!token) {
+      router.push("/login");
+      return;
+    }
+
+    try {
+      setIsLoading(true);
+      const avatarList = await apiFetch<AvatarRead[]>("/api/v1/avatars", {
+        headers: authHeaders(token),
+      });
+      setAvatars(avatarList);
+      setError(null);
+    } catch (caughtError) {
+      if (caughtError instanceof ApiError && caughtError.status === 401) {
+        clearAuthSession();
+        router.push("/login");
+        return;
+      }
+      setError(caughtError instanceof Error ? caughtError.message : "Unable to load clones.");
+    } finally {
+      setIsLoading(false);
+    }
+  }, [router]);
+
+  async function retryAvatar(avatarId: string) {
+    const token = getStoredToken();
+    if (!token) {
+      router.push("/login");
+      return;
+    }
+
+    try {
+      const result = await apiFetch<AvatarQueuedResponse>(`/api/v1/avatars/${avatarId}/retry`, {
+        method: "POST",
+        headers: authHeaders(token),
+      });
+      setAvatars((current) =>
+        current.map((avatar) => (avatar.id === avatarId ? result.avatar : avatar)),
+      );
+    } catch (caughtError) {
+      setError(caughtError instanceof Error ? caughtError.message : "Retry failed.");
+    }
+  }
+
+  useEffect(() => {
+    const initialLoad = window.setTimeout(() => void loadAvatars(), 0);
+    const interval = window.setInterval(() => void loadAvatars(), 10000);
+    return () => {
+      window.clearTimeout(initialLoad);
+      window.clearInterval(interval);
+    };
+  }, [loadAvatars]);
+
+  return (
+    <main className="space-y-6">
+      <section className="rounded-3xl border border-slate-200 bg-white/80 p-8 shadow-sm">
+        <p className="text-sm font-semibold uppercase tracking-[0.3em] text-teal-700">My Clones</p>
+        <h1 className="mt-3 text-4xl font-black text-slate-950">Manage your avatar clones.</h1>
+        <p className="mt-3 text-slate-600">
+          Track processing, provider IDs, failures, and ready avatars for video generation.
+        </p>
+      </section>
+
+      {error ? (
+        <section className="rounded-3xl border border-red-100 bg-red-50 p-5 font-semibold text-red-700">
+          {error}
+        </section>
+      ) : null}
+
+      <section className="grid gap-4">
+        {isLoading && avatars.length === 0 ? (
+          <CloneEmptyState message="Loading clones..." />
+        ) : avatars.length === 0 ? (
+          <CloneEmptyState message="No clones yet. Create one from a validated dataset." />
+        ) : (
+          avatars.map((avatar) => (
+            <article
+              key={avatar.id}
+              className="rounded-3xl border border-slate-200 bg-white/85 p-6 shadow-sm"
+            >
+              <div className="flex flex-col gap-4 md:flex-row md:items-start md:justify-between">
+                <div>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <h2 className="text-2xl font-black text-slate-950">{avatar.name}</h2>
+                    <StatusBadge status={avatar.status} />
+                  </div>
+                  <p className="mt-2 text-sm text-slate-500">
+                    Created {new Date(avatar.created_at).toLocaleString()}
+                  </p>
+                  <dl className="mt-4 grid gap-2 text-sm text-slate-600 md:grid-cols-2">
+                    <div>
+                      <dt className="font-bold">ElevenLabs voice</dt>
+                      <dd className="font-mono text-xs">{avatar.elevenlabs_voice_id ?? "pending"}</dd>
+                    </div>
+                    <div>
+                      <dt className="font-bold">HeyGen avatar</dt>
+                      <dd className="font-mono text-xs">{avatar.heygen_avatar_id ?? "pending"}</dd>
+                    </div>
+                  </dl>
+                  {avatar.failure_reason ? (
+                    <p className="mt-4 rounded-2xl bg-red-50 px-4 py-3 text-sm font-semibold text-red-700">
+                      {avatar.failure_reason}
+                    </p>
+                  ) : null}
+                </div>
+                <div className="flex gap-3">
+                  {avatar.status === "ready" ? (
+                    <Link
+                      href="/dashboard/generate"
+                      className="rounded-full bg-slate-950 px-5 py-3 text-sm font-bold text-white"
+                    >
+                      Use
+                    </Link>
+                  ) : null}
+                  {avatar.status === "failed" ? (
+                    <button
+                      type="button"
+                      onClick={() => void retryAvatar(avatar.id)}
+                      className="rounded-full border border-slate-300 px-5 py-3 text-sm font-bold text-slate-700"
+                    >
+                      Retry
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            </article>
+          ))
+        )}
+      </section>
+    </main>
+  );
+}
+
+function CloneEmptyState({ message }: { message: string }) {
+  return (
+    <section className="rounded-3xl border border-dashed border-slate-300 bg-white/60 p-8 text-center">
+      <p className="font-semibold text-slate-600">{message}</p>
+      <Link href="/dashboard/create-clone" className="mt-4 inline-flex font-bold text-teal-700">
+        Create a clone
+      </Link>
+    </section>
+  );
+}
+
+function StatusBadge({ status }: { status: string }) {
+  const tone =
+    status === "ready"
+      ? "bg-teal-50 text-teal-700"
+      : status === "failed"
+        ? "bg-red-50 text-red-700"
+        : "bg-amber-50 text-amber-700";
+
+  return <span className={`rounded-full px-3 py-1 text-xs font-black uppercase ${tone}`}>{status}</span>;
+}
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
+
+import { apiFetch, authHeaders } from "@/lib/api";
+import { getStoredToken } from "@/lib/auth";
+import { clearAuthForUnauthorized, userFacingError } from "@/lib/errors";
+import type { SecuritySession } from "@/types/api";
+
+export default function SettingsPage() {
+  const router = useRouter();
+  const [session, setSession] = useState<SecuritySession | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [isLoading, setIsLoading] = useState(true);
+
+  const loadSession = useCallback(async () => {
+    const token = getStoredToken();
+    if (!token) {
+      router.push("/login");
+      return;
+    }
+
+    try {
+      setIsLoading(true);
+      const securitySession = await apiFetch<SecuritySession>("/api/v1/security/session", {
+        headers: authHeaders(token),
+      });
+      setSession(securitySession);
+      setError(null);
+    } catch (caughtError) {
+      if (clearAuthForUnauthorized(caughtError)) {
+        router.push("/login");
+        return;
+      }
+      setError(userFacingError(caughtError));
+    } finally {
+      setIsLoading(false);
+    }
+  }, [router]);
+
+  useEffect(() => {
+    const timeout = window.setTimeout(() => void loadSession(), 0);
+    return () => window.clearTimeout(timeout);
+  }, [loadSession]);
+
+  return (
+    <main className="space-y-6">
+      <section className="rounded-3xl border border-slate-200 bg-white/80 p-8 shadow-sm">
+        <p className="text-sm font-semibold uppercase tracking-[0.3em] text-teal-700">Settings</p>
+        <h1 className="mt-3 text-4xl font-black text-slate-950">Security and session state.</h1>
+        <p className="mt-3 max-w-2xl text-slate-600">
+          Review your active authentication mode, rate limit tier, request trace ID, and transport posture.
+        </p>
+      </section>
+
+      {error ? (
+        <section className="rounded-3xl border border-red-100 bg-red-50 p-5 font-semibold text-red-700">
+          {error}
+        </section>
+      ) : null}
+
+      <section className="grid gap-4 md:grid-cols-2">
+        <SecurityCard label="Email" value={session?.email ?? (isLoading ? "Loading" : "Unavailable")} />
+        <SecurityCard label="Auth mode" value={session?.auth_mode ?? "bearer_token"} />
+        <SecurityCard label="Plan" value={session?.plan ?? "Loading"} />
+        <SecurityCard label="Subscription" value={session?.subscription_status ?? "Loading"} />
+        <SecurityCard label="Rate limit" value={`${session?.rate_limit_rps ?? 0} req/sec`} />
+        <SecurityCard label="Secure transport" value={session?.secure_transport ? "HTTPS" : "Local HTTP"} />
+        <SecurityCard label="Request ID" value={session?.request_id ?? "pending"} mono />
+        <SecurityCard label="User ID" value={session?.user_id ?? "pending"} mono />
+      </section>
+
+      <section className="rounded-3xl border border-amber-100 bg-amber-50 p-5 text-sm font-semibold text-amber-800">
+        Bearer tokens are stored in local storage for this development build. Phase 7 keeps CSRF out
+        of scope because the app is not using cookie-based auth.
+      </section>
+    </main>
+  );
+}
+
+function SecurityCard({ label, value, mono = false }: { label: string; value: string; mono?: boolean }) {
+  return (
+    <article className="rounded-3xl border border-slate-200 bg-white/85 p-6 shadow-sm">
+      <p className="text-sm font-semibold uppercase tracking-[0.2em] text-slate-500">{label}</p>
+      <p className={`mt-3 break-all text-xl font-black text-slate-950 ${mono ? "font-mono text-sm" : ""}`}>
+        {value}
+      </p>
+    </article>
+  );
+}
+"use client";
+
+import { FormEvent, useCallback, useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
+
+import { apiFetch, authHeaders } from "@/lib/api";
+import { getStoredToken } from "@/lib/auth";
+import type { TeamRead } from "@/types/api";
+
+export default function TeamPage() {
+  const router = useRouter();
+  const [teams, setTeams] = useState<TeamRead[]>([]);
+  const [teamName, setTeamName] = useState("");
+  const [memberEmail, setMemberEmail] = useState("");
+  const [role, setRole] = useState("editor");
+  const [error, setError] = useState<string | null>(null);
+
+  const loadTeams = useCallback(async () => {
+    const token = getStoredToken();
+    if (!token) {
+      router.push("/login");
+      return;
+    }
+    setTeams(await apiFetch<TeamRead[]>("/api/v1/teams", { headers: authHeaders(token) }));
+  }, [router]);
+
+  useEffect(() => {
+    const timeout = window.setTimeout(() => void loadTeams(), 0);
+    return () => window.clearTimeout(timeout);
+  }, [loadTeams]);
+
+  async function createTeam(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const token = getStoredToken();
+    if (!token) return;
+    try {
+      await apiFetch<TeamRead>("/api/v1/teams", { method: "POST", headers: authHeaders(token), body: JSON.stringify({ name: teamName }) });
+      setTeamName("");
+      await loadTeams();
+    } catch (caughtError) {
+      setError(caughtError instanceof Error ? caughtError.message : "Unable to create team.");
+    }
+  }
+
+  async function addMember(teamId: string) {
+    const token = getStoredToken();
+    if (!token) return;
+    try {
+      await apiFetch(`/api/v1/teams/${teamId}/members`, { method: "POST", headers: authHeaders(token), body: JSON.stringify({ email: memberEmail, role }) });
+      setMemberEmail("");
+      await loadTeams();
+    } catch (caughtError) {
+      setError(caughtError instanceof Error ? caughtError.message : "Unable to add member.");
+    }
+  }
+
+  return (
+    <main className="space-y-6">
+      <section className="rounded-3xl border border-slate-200 bg-white/85 p-8 shadow-sm">
+        <p className="text-sm font-semibold uppercase tracking-[0.3em] text-teal-700">Team</p>
+        <h1 className="mt-3 text-4xl font-black text-slate-950">Agency team workspace.</h1>
+        {error ? <p className="mt-4 rounded-2xl bg-red-50 px-4 py-3 text-sm font-semibold text-red-700">{error}</p> : null}
+        <form onSubmit={createTeam} className="mt-6 flex flex-col gap-3 sm:flex-row">
+          <input value={teamName} onChange={(event) => setTeamName(event.target.value)} required placeholder="Team name" className="flex-1 rounded-2xl border border-slate-200 px-4 py-3" />
+          <button className="rounded-full bg-slate-950 px-5 py-3 text-sm font-bold text-white">Create team</button>
+        </form>
+      </section>
+      {teams.map((team) => (
+        <article key={team.id} className="rounded-3xl border border-slate-200 bg-white/85 p-6 shadow-sm">
+          <h2 className="text-2xl font-black text-slate-950">{team.name}</h2>
+          <p className="mt-2 text-sm text-slate-500">Plan: {team.plan}</p>
+          <div className="mt-4 grid gap-2">
+            {team.members.map((member) => <p key={member.id} className="rounded-2xl bg-slate-50 px-4 py-3 text-sm font-semibold text-slate-600">{member.user_id} - {member.role}</p>)}
+          </div>
+          <div className="mt-5 flex flex-col gap-3 sm:flex-row">
+            <input value={memberEmail} onChange={(event) => setMemberEmail(event.target.value)} placeholder="member@example.com" className="flex-1 rounded-2xl border border-slate-200 px-4 py-3" />
+            <select value={role} onChange={(event) => setRole(event.target.value)} className="rounded-2xl border border-slate-200 px-4 py-3">
+              <option value="admin">admin</option>
+              <option value="editor">editor</option>
+              <option value="viewer">viewer</option>
+            </select>
+            <button type="button" onClick={() => void addMember(team.id)} className="rounded-full border border-slate-300 px-5 py-3 text-sm font-bold">Add member</button>
+          </div>
+        </article>
+      ))}
+    </main>
+  );
+}
+"use client";
+
+import { FormEvent, useCallback, useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
+
+import { apiFetch, authHeaders } from "@/lib/api";
+import { getStoredToken } from "@/lib/auth";
+import type { ApiKeyCreateResponse, ApiKeyRead, WebhookCreateResponse, WebhookRead } from "@/types/api";
+
+export default function WebhooksPage() {
+  const router = useRouter();
+  const [webhooks, setWebhooks] = useState<WebhookRead[]>([]);
+  const [apiKeys, setApiKeys] = useState<ApiKeyRead[]>([]);
+  const [targetUrl, setTargetUrl] = useState("");
+  const [keyName, setKeyName] = useState("");
+  const [secret, setSecret] = useState("");
+  const [apiToken, setApiToken] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    const token = getStoredToken();
+    if (!token) {
+      router.push("/login");
+      return;
+    }
+    const [hookList, keyList] = await Promise.all([
+      apiFetch<WebhookRead[]>("/api/v1/webhooks", { headers: authHeaders(token) }),
+      apiFetch<ApiKeyRead[]>("/api/v1/api-keys", { headers: authHeaders(token) }),
+    ]);
+    setWebhooks(hookList);
+    setApiKeys(keyList);
+  }, [router]);
+
+  useEffect(() => {
+    const timeout = window.setTimeout(() => void load(), 0);
+    return () => window.clearTimeout(timeout);
+  }, [load]);
+
+  async function createWebhook(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const token = getStoredToken();
+    if (!token) return;
+    try {
+      const response = await apiFetch<WebhookCreateResponse>("/api/v1/webhooks", {
+        method: "POST",
+        headers: authHeaders(token),
+        body: JSON.stringify({ target_url: targetUrl, events: ["video.completed"] }),
+      });
+      setSecret(response.signing_secret);
+      setTargetUrl("");
+      await load();
+    } catch (caughtError) {
+      setError(caughtError instanceof Error ? caughtError.message : "Unable to create webhook.");
+    }
+  }
+
+  async function rotateWebhook(webhookId: string) {
+    const token = getStoredToken();
+    if (!token) return;
+    try {
+      const response = await apiFetch<WebhookCreateResponse>(`/api/v1/webhooks/${webhookId}/rotate`, {
+        method: "POST",
+        headers: authHeaders(token),
+      });
+      setSecret(response.signing_secret);
+      await load();
+    } catch (caughtError) {
+      setError(caughtError instanceof Error ? caughtError.message : "Unable to rotate webhook secret.");
+    }
+  }
+
+  async function createApiKey(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const token = getStoredToken();
+    if (!token) return;
+    try {
+      const response = await apiFetch<ApiKeyCreateResponse>("/api/v1/api-keys", {
+        method: "POST",
+        headers: authHeaders(token),
+        body: JSON.stringify({ name: keyName }),
+      });
+      setApiToken(response.token);
+      setKeyName("");
+      await load();
+    } catch (caughtError) {
+      setError(caughtError instanceof Error ? caughtError.message : "Unable to create API key.");
+    }
+  }
+
+  return (
+    <main className="grid gap-6 lg:grid-cols-2">
+      <section className="rounded-3xl border border-slate-200 bg-white/85 p-8 shadow-sm">
+        <p className="text-sm font-semibold uppercase tracking-[0.3em] text-teal-700">Webhooks</p>
+        <h1 className="mt-3 text-4xl font-black text-slate-950">Outbound automation.</h1>
+        {error ? <p className="mt-4 rounded-2xl bg-red-50 px-4 py-3 text-sm font-semibold text-red-700">{error}</p> : null}
+        <form onSubmit={createWebhook} className="mt-6 space-y-3">
+          <input value={targetUrl} onChange={(event) => setTargetUrl(event.target.value)} required placeholder="https://example.com/webhook" className="w-full rounded-2xl border border-slate-200 px-4 py-3" />
+          <button className="rounded-full bg-slate-950 px-5 py-3 text-sm font-bold text-white">Create webhook</button>
+        </form>
+        {secret ? <p className="mt-4 break-all rounded-2xl bg-amber-50 p-4 text-sm font-semibold text-amber-800">Save signing secret once: {secret}</p> : null}
+        <div className="mt-5 space-y-3">
+          {webhooks.map((hook) => (
+            <div key={hook.id} className="rounded-2xl bg-slate-50 p-4 text-sm">
+              <p className="break-all font-semibold text-slate-900">{hook.target_url}</p>
+              <p className="mt-2 text-slate-600">{hook.events.join(", ")}</p>
+              <p className="mt-2 break-all text-xs text-slate-500">Fingerprint: {hook.secret_fingerprint}</p>
+              {hook.previous_secret_expires_at ? (
+                <p className="mt-2 text-xs text-amber-700">Previous secret active until {new Date(hook.previous_secret_expires_at).toLocaleString()}</p>
+              ) : null}
+              <button type="button" onClick={() => void rotateWebhook(hook.id)} className="mt-3 rounded-full border border-slate-300 px-4 py-2 text-xs font-bold text-slate-800">
+                Rotate secret
+              </button>
+            </div>
+          ))}
+        </div>
+      </section>
+      <section className="rounded-3xl border border-slate-200 bg-white/85 p-8 shadow-sm">
+        <p className="text-sm font-semibold uppercase tracking-[0.3em] text-teal-700">API Access</p>
+        <h2 className="mt-3 text-3xl font-black text-slate-950">Pro API keys.</h2>
+        <form onSubmit={createApiKey} className="mt-6 space-y-3">
+          <input value={keyName} onChange={(event) => setKeyName(event.target.value)} required placeholder="Integration key name" className="w-full rounded-2xl border border-slate-200 px-4 py-3" />
+          <button className="rounded-full bg-teal-700 px-5 py-3 text-sm font-bold text-white">Create API key</button>
+        </form>
+        {apiToken ? <p className="mt-4 break-all rounded-2xl bg-amber-50 p-4 text-sm font-semibold text-amber-800">Save API token once: {apiToken}</p> : null}
+        <div className="mt-5 space-y-3">
+          {apiKeys.map((key) => (
+            <div key={key.id} className="rounded-2xl bg-slate-50 p-4 text-sm">
+              <p className="font-semibold text-slate-900">{key.name}</p>
+              <p className="mt-2 break-all text-xs text-slate-500">Prefix: {key.prefix}</p>
+              <p className="mt-1 break-all text-xs text-slate-500">Fingerprint: {key.fingerprint}</p>
+              <p className="mt-1 text-xs text-slate-500">Last used: {key.last_used_at ? new Date(key.last_used_at).toLocaleString() : "Never"}</p>
+            </div>
+          ))}
+        </div>
+      </section>
+    </main>
+  );
+}
+"use client";
+
+import { FormEvent, useCallback, useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
+
+import { apiFetch, authHeaders } from "@/lib/api";
+import { getStoredToken } from "@/lib/auth";
+import type { ScriptGenerateResponse, ScriptTemplateRead } from "@/types/api";
+
+const languages = ["English", "Spanish", "French", "German", "Italian", "Portuguese", "Dutch"];
+
+export default function TemplatesPage() {
+  const router = useRouter();
+  const [templates, setTemplates] = useState<ScriptTemplateRead[]>([]);
+  const [name, setName] = useState("");
+  const [language, setLanguage] = useState("English");
+  const [template, setTemplate] = useState("Hook, three concise points, clear CTA.");
+  const [topic, setTopic] = useState("");
+  const [generated, setGenerated] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  const loadTemplates = useCallback(async () => {
+    const token = getStoredToken();
+    if (!token) {
+      router.push("/login");
+      return;
+    }
+    try {
+      setTemplates(await apiFetch<ScriptTemplateRead[]>("/api/v1/templates", { headers: authHeaders(token) }));
+    } catch (caughtError) {
+      setError(caughtError instanceof Error ? caughtError.message : "Unable to load templates.");
+    }
+  }, [router]);
+
+  useEffect(() => {
+    const timeout = window.setTimeout(() => void loadTemplates(), 0);
+    return () => window.clearTimeout(timeout);
+  }, [loadTemplates]);
+
+  async function saveTemplate(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const token = getStoredToken();
+    if (!token) {
+      router.push("/login");
+      return;
+    }
+    try {
+      await apiFetch<ScriptTemplateRead>("/api/v1/templates", {
+        method: "POST",
+        headers: authHeaders(token),
+        body: JSON.stringify({ name, language, template, description: null, is_public: false }),
+      });
+      setName("");
+      await loadTemplates();
+    } catch (caughtError) {
+      setError(caughtError instanceof Error ? caughtError.message : "Unable to save template.");
+    }
+  }
+
+  async function generateScript() {
+    const token = getStoredToken();
+    if (!token) {
+      router.push("/login");
+      return;
+    }
+    try {
+      const response = await apiFetch<ScriptGenerateResponse>("/api/v1/scripts/generate", {
+        method: "POST",
+        headers: authHeaders(token),
+        body: JSON.stringify({ topic, language, template }),
+      });
+      setGenerated(response.script);
+    } catch (caughtError) {
+      setError(caughtError instanceof Error ? caughtError.message : "Unable to generate script.");
+    }
+  }
+
+  return (
+    <main className="grid gap-6 lg:grid-cols-[0.9fr_1.1fr]">
+      <section className="rounded-3xl border border-slate-200 bg-white/85 p-8 shadow-sm">
+        <p className="text-sm font-semibold uppercase tracking-[0.3em] text-teal-700">Templates</p>
+        <h1 className="mt-3 text-4xl font-black text-slate-950">Multilingual script templates.</h1>
+        {error ? <p className="mt-4 rounded-2xl bg-red-50 px-4 py-3 text-sm font-semibold text-red-700">{error}</p> : null}
+        <form onSubmit={saveTemplate} className="mt-6 space-y-4">
+          <input value={name} onChange={(event) => setName(event.target.value)} required placeholder="Template name" className="w-full rounded-2xl border border-slate-200 px-4 py-3" />
+          <select value={language} onChange={(event) => setLanguage(event.target.value)} className="w-full rounded-2xl border border-slate-200 px-4 py-3">
+            {languages.map((item) => <option key={item}>{item}</option>)}
+          </select>
+          <textarea value={template} onChange={(event) => setTemplate(event.target.value)} rows={7} className="w-full rounded-2xl border border-slate-200 px-4 py-3" />
+          <button className="rounded-full bg-slate-950 px-5 py-3 text-sm font-bold text-white">Save template</button>
+        </form>
+      </section>
+      <section className="space-y-5">
+        <section className="rounded-3xl border border-slate-200 bg-white/85 p-6 shadow-sm">
+          <h2 className="text-2xl font-black text-slate-950">Generate with template</h2>
+          <textarea value={topic} onChange={(event) => setTopic(event.target.value)} rows={4} placeholder="Topic" className="mt-4 w-full rounded-2xl border border-slate-200 px-4 py-3" />
+          <button type="button" onClick={() => void generateScript()} className="mt-4 rounded-full bg-teal-700 px-5 py-3 text-sm font-bold text-white">Generate script</button>
+          {generated ? <pre className="mt-4 whitespace-pre-wrap rounded-2xl bg-slate-950 p-4 text-sm text-white">{generated}</pre> : null}
+        </section>
+        <section className="rounded-3xl border border-slate-200 bg-white/85 p-6 shadow-sm">
+          <h2 className="text-2xl font-black text-slate-950">Saved templates</h2>
+          <div className="mt-4 space-y-3">
+            {templates.map((item) => (
+              <button key={item.id} type="button" onClick={() => { setTemplate(item.template); setLanguage(item.language ?? "English"); }} className="w-full rounded-2xl border border-slate-100 bg-slate-50 p-4 text-left">
+                <p className="font-black text-slate-950">{item.name}</p>
+                <p className="text-sm text-slate-500">{item.language ?? "Any language"}</p>
+              </button>
+            ))}
+          </div>
+        </section>
+      </section>
+    </main>
+  );
+}
+"use client";
+
+import { FormEvent, useEffect, useState } from "react";
+
+const STORAGE_KEY = "ai_avatar_pipeline_brand_settings";
+
+type BrandSettings = {
+  brandName: string;
+  primaryColor: string;
+  logoUrl: string;
+};
+
+export default function BrandPage() {
+  const [settings, setSettings] = useState<BrandSettings>({
+    brandName: "",
+    primaryColor: "#0f766e",
+    logoUrl: "",
+  });
+
+  useEffect(() => {
+    const timeout = window.setTimeout(() => {
+      const raw = window.localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        setSettings(JSON.parse(raw) as BrandSettings);
+      }
+    }, 0);
+    return () => window.clearTimeout(timeout);
+  }, []);
+
+  function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+  }
+
+  return (
+    <main className="grid gap-6 lg:grid-cols-[0.9fr_1.1fr]">
+      <section className="rounded-3xl border border-slate-200 bg-white/85 p-8 shadow-sm">
+        <p className="text-sm font-semibold uppercase tracking-[0.3em] text-teal-700">Brand</p>
+        <h1 className="mt-3 text-4xl font-black text-slate-950">Brand assets and watermark posture.</h1>
+        <p className="mt-3 text-slate-600">
+          Creator and Pro plans remove watermarks. Store brand references here for agency workflows.
+        </p>
+        <form onSubmit={save} className="mt-6 space-y-4">
+          <input value={settings.brandName} onChange={(event) => setSettings((current) => ({ ...current, brandName: event.target.value }))} placeholder="Brand name" className="w-full rounded-2xl border border-slate-200 px-4 py-3" />
+          <input value={settings.logoUrl} onChange={(event) => setSettings((current) => ({ ...current, logoUrl: event.target.value }))} placeholder="Logo URL" className="w-full rounded-2xl border border-slate-200 px-4 py-3" />
+          <input value={settings.primaryColor} onChange={(event) => setSettings((current) => ({ ...current, primaryColor: event.target.value }))} type="color" className="h-14 w-full rounded-2xl border border-slate-200 px-4 py-3" />
+          <button className="rounded-full bg-slate-950 px-5 py-3 text-sm font-bold text-white">Save brand settings</button>
+        </form>
+      </section>
+      <section className="rounded-3xl border border-slate-200 bg-white/85 p-8 shadow-sm">
+        <div className="rounded-[2rem] p-8 text-white" style={{ backgroundColor: settings.primaryColor }}>
+          <p className="text-sm font-semibold uppercase tracking-[0.3em] opacity-80">Preview</p>
+          <h2 className="mt-3 text-4xl font-black">{settings.brandName || "Your Brand"}</h2>
+          <p className="mt-3 max-w-xl opacity-90">
+            Use these brand references when preparing final rendered videos and client-facing workflows.
+          </p>
+          {settings.logoUrl ? (
+            <p className="mt-6 break-all rounded-2xl bg-white/90 p-3 text-sm font-bold text-slate-950">
+              Logo: {settings.logoUrl}
+            </p>
+          ) : null}
+        </div>
+      </section>
+    </main>
+  );
+}
+"use client";
+
+import { motion } from "framer-motion";
+import { Shield, Scale, FileText, Lock } from "lucide-react";
+
+export default function TermsPage() {
+  const sections = [
+    {
+      title: "1. Acceptance of Terms",
+      content: "By accessing and using ItsMe, you agree to be bound by these Terms of Use and all applicable laws and regulations. If you do not agree with any of these terms, you are prohibited from using or accessing this site.",
+      icon: Shield
+    },
+    {
+      title: "2. Use License",
+      content: "ItsMe grants you a limited, non-exclusive, non-transferable license to create and use AI avatars and generated videos for personal or commercial use, provided you comply with our Acceptable Use Policy. You may not use our technology to create deepfakes of individuals without their explicit, recorded consent.",
+      icon: Scale
+    },
+    {
+      title: "3. Content Ownership",
+      content: "You retain all ownership rights to the training data (videos/audio) you upload. By uploading content, you grant ItsMe a worldwide, non-exclusive license to process that data solely for the purpose of creating your digital twin and generating videos as requested by you.",
+      icon: FileText
+    },
+    {
+      title: "4. Acceptable Use",
+      content: "You agree not to use ItsMe to generate content that is: (a) unlawful, harmful, or threatening; (b) infringes on intellectual property rights; (c) contains sexually explicit material; (d) promotes hate speech or discrimination.",
+      icon: Lock
+    }
+  ];
+
+  return (
+    <div className="flex flex-col gap-16 pb-24">
+      <section className="text-center">
+        <h1 className="text-4xl font-black tracking-tight text-slate-950 md:text-6xl">
+          Terms of <span className="text-teal-600">Use</span>
+        </h1>
+        <p className="mt-6 mx-auto max-w-2xl text-lg text-slate-600">
+          Last updated: April 26, 2026. Please read these terms carefully before using our services.
+        </p>
+      </section>
+
+      <div className="mx-auto max-w-4xl space-y-12">
+        {sections.map((section, idx) => (
+          <motion.div 
+            key={idx}
+            initial={{ opacity: 0, y: 20 }}
+            whileInView={{ opacity: 1, y: 0 }}
+            viewport={{ once: true }}
+            className="rounded-[2.5rem] border border-slate-100 bg-white p-8 shadow-sm md:p-12"
+          >
+            <div className="mb-6 flex h-12 w-12 items-center justify-center rounded-2xl bg-teal-50 text-teal-600">
+              <section.icon size={24} />
+            </div>
+            <h2 className="text-2xl font-black text-slate-950">{section.title}</h2>
+            <div className="mt-6 text-lg leading-relaxed text-slate-600 space-y-4">
+              <p>{section.content}</p>
+            </div>
+          </motion.div>
+        ))}
+      </div>
+
+      <section className="mx-auto max-w-2xl rounded-3xl bg-slate-950 p-8 text-white text-center">
+        <h3 className="text-xl font-bold">Questions about our terms?</h3>
+        <p className="mt-2 text-slate-400">Our legal team is here to help clarify any points.</p>
+        <button className="mt-6 rounded-full bg-teal-600 px-8 py-3 font-bold text-white transition-transform hover:scale-105">
+          Contact Legal Team
+        </button>
+      </section>
+    </div>
+  );
+}
+"use client";
+
+import { motion } from "framer-motion";
+import { Eye, ShieldCheck, Database, Trash2 } from "lucide-react";
+
+export default function PrivacyPage() {
+  const sections = [
+    {
+      title: "1. Data Collection",
+      content: "We collect information you provide directly to us when you create an account, specifically training videos, audio samples, and consent recordings. We also collect basic account info like your email and name.",
+      icon: Eye
+    },
+    {
+      title: "2. How We Use Data",
+      content: "Your biometric and training data is used exclusively to generate your AI avatar clone. We do not sell your data to third parties. We use industry-standard encryption to protect your media in transit and at rest.",
+      icon: Database
+    },
+    {
+      title: "3. Data Security",
+      content: "All uploaded media is stored in private, encrypted S3 buckets. Access is restricted to our automated processing pipeline. We use Supabase and AWS security best practices to ensure your data remains your own.",
+      icon: ShieldCheck
+    },
+    {
+      title: "4. Your Rights",
+      content: "You have the right to access, correct, or delete your training data and avatars at any time. Upon request, we will permanently remove all source media and generated models from our servers within 30 days.",
+      icon: Trash2
+    }
+  ];
+
+  return (
+    <div className="flex flex-col gap-16 pb-24">
+      <section className="text-center">
+        <h1 className="text-4xl font-black tracking-tight text-slate-950 md:text-6xl">
+          Privacy <span className="text-teal-600">Policy</span>
+        </h1>
+        <p className="mt-6 mx-auto max-w-2xl text-lg text-slate-600">
+          Your privacy is our priority. Learn how we protect your digital identity and training data.
+        </p>
+      </section>
+
+      <div className="mx-auto max-w-4xl space-y-12">
+        {sections.map((section, idx) => (
+          <motion.div 
+            key={idx}
+            initial={{ opacity: 0, y: 20 }}
+            whileInView={{ opacity: 1, y: 0 }}
+            viewport={{ once: true }}
+            className="rounded-[2.5rem] border border-slate-100 bg-white p-8 shadow-sm md:p-12"
+          >
+            <div className="mb-6 flex h-12 w-12 items-center justify-center rounded-2xl bg-teal-50 text-teal-600">
+              <section.icon size={24} />
+            </div>
+            <h2 className="text-2xl font-black text-slate-950">{section.title}</h2>
+            <div className="mt-6 text-lg leading-relaxed text-slate-600 space-y-4">
+              <p>{section.content}</p>
+            </div>
+          </motion.div>
+        ))}
+      </div>
+
+      <section className="mx-auto max-w-2xl rounded-3xl bg-slate-50 p-8 text-center border border-slate-100">
+        <h3 className="text-xl font-bold text-slate-900">Dedicated to Privacy</h3>
+        <p className="mt-2 text-slate-500">We are GDPR and CCPA compliant in our data processing practices.</p>
+        <button className="mt-6 rounded-full bg-slate-900 px-8 py-3 font-bold text-white transition-transform hover:scale-105">
+          Download Data Summary
+        </button>
+      </section>
+    </div>
+  );
+}
+"use client";
+
+import { motion } from "framer-motion";
+import { CreditCard, Ban, RefreshCw, HelpCircle } from "lucide-react";
+
+export default function RefundPage() {
+  const sections = [
+    {
+      title: "1. Subscription Refunds",
+      content: "Subscriptions can be cancelled at any time through your dashboard. We offer a 14-day 'no-questions-asked' refund policy for new subscriptions, provided no credits have been used during that period.",
+      icon: CreditCard
+    },
+    {
+      title: "2. Credit Usage",
+      content: "Credits are consumed upon avatar creation and video generation. Once credits are used, they are non-refundable as they represent processing power and API costs incurred by ItsMe.",
+      icon: RefreshCw
+    },
+    {
+      title: "3. Technical Issues",
+      content: "If a video generation fails due to a technical error on our side, the credits will be automatically refunded to your balance. If the error persists, please contact support for a manual review.",
+      icon: HelpCircle
+    },
+    {
+      title: "4. Cancellation",
+      content: "Upon cancellation of a subscription, you will maintain access to your remaining credits and features until the end of your current billing cycle.",
+      icon: Ban
+    }
+  ];
+
+  return (
+    <div className="flex flex-col gap-16 pb-24">
+      <section className="text-center">
+        <h1 className="text-4xl font-black tracking-tight text-slate-950 md:text-6xl">
+          Refund <span className="text-teal-600">Policy</span>
+        </h1>
+        <p className="mt-6 mx-auto max-w-2xl text-lg text-slate-600">
+          Transparent and fair policies for our digital services and credit system.
+        </p>
+      </section>
+
+      <div className="mx-auto max-w-4xl space-y-12">
+        {sections.map((section, idx) => (
+          <motion.div 
+            key={idx}
+            initial={{ opacity: 0, y: 20 }}
+            whileInView={{ opacity: 1, y: 0 }}
+            viewport={{ once: true }}
+            className="rounded-[2.5rem] border border-slate-100 bg-white p-8 shadow-sm md:p-12"
+          >
+            <div className="mb-6 flex h-12 w-12 items-center justify-center rounded-2xl bg-teal-50 text-teal-600">
+              <section.icon size={24} />
+            </div>
+            <h2 className="text-2xl font-black text-slate-950">{section.title}</h2>
+            <div className="mt-6 text-lg leading-relaxed text-slate-600 space-y-4">
+              <p>{section.content}</p>
+            </div>
+          </motion.div>
+        ))}
+      </div>
+
+      <section className="mx-auto max-w-2xl rounded-3xl bg-slate-950 p-8 text-white text-center">
+        <h3 className="text-xl font-bold">Need a refund?</h3>
+        <p className="mt-2 text-slate-400">Our support team reviews all requests within 24 hours.</p>
+        <button className="mt-6 rounded-full bg-teal-600 px-8 py-3 font-bold text-white transition-transform hover:scale-105">
+          Submit Refund Request
+        </button>
+      </section>
+    </div>
+  );
+}
+"use client";
+
+import { motion } from "framer-motion";
+import { Cookie, ShieldCheck, Settings, Eye } from "lucide-react";
+
+export default function CookiePolicyPage() {
+  const sections = [
+    {
+      title: "1. What are Cookies?",
+      content: "Cookies are small text files stored on your device when you visit our website. They help us provide you with a better experience by remembering your preferences and understanding how you use our service.",
+      icon: Cookie
+    },
+    {
+      title: "2. How We Use Cookies",
+      content: "We use essential cookies to keep you logged in and secure your account. We also use analytical cookies to help us improve our platform by understanding which features are most popular.",
+      icon: Eye
+    },
+    {
+      title: "3. Managing Your Preferences",
+      content: "You can control and manage cookies through your browser settings. However, please note that disabling certain cookies may impact the functionality of our platform.",
+      icon: Settings
+    },
+    {
+      title: "4. Your Privacy",
+      content: "We are committed to protecting your data. Any information collected through cookies is handled in accordance with our Privacy Policy.",
+      icon: ShieldCheck
+    }
+  ];
+
+  return (
+    <div className="flex flex-col gap-16 pb-24">
+      <section className="text-center">
+        <h1 className="text-4xl font-black tracking-tight text-slate-950 md:text-6xl">
+          Cookie <span className="text-teal-600">Policy</span>
+        </h1>
+        <p className="mt-6 mx-auto max-w-2xl text-lg text-slate-600">
+          How we use cookies to improve your experience while keeping your data secure.
+        </p>
+      </section>
+
+      <div className="mx-auto max-w-4xl space-y-12">
+        {sections.map((section, idx) => (
+          <motion.div 
+            key={idx}
+            initial={{ opacity: 0, y: 20 }}
+            whileInView={{ opacity: 1, y: 0 }}
+            viewport={{ once: true }}
+            className="rounded-[2.5rem] border border-slate-100 bg-white p-8 shadow-sm md:p-12"
+          >
+            <div className="mb-6 flex h-12 w-12 items-center justify-center rounded-2xl bg-teal-50 text-teal-600">
+              <section.icon size={24} />
+            </div>
+            <h2 className="text-2xl font-black text-slate-950">{section.title}</h2>
+            <div className="mt-6 text-lg leading-relaxed text-slate-600 space-y-4">
+              <p>{section.content}</p>
+            </div>
+          </motion.div>
+        ))}
+      </div>
+
+      <section className="mx-auto max-w-2xl rounded-3xl bg-slate-950 p-8 text-white text-center">
+        <h3 className="text-xl font-bold">Questions about your data?</h3>
+        <p className="mt-2 text-slate-400">Our privacy officer is available to answer any questions.</p>
+        <button className="mt-6 rounded-full bg-teal-600 px-8 py-3 font-bold text-white transition-transform hover:scale-105">
+          Contact Privacy Officer
+        </button>
+      </section>
+    </div>
+  );
+}
+import { apiFetch, authHeaders } from "./api";
+import type { AvatarRead, DatasetRead, DatasetUploadUrlResponse, VideoRead } from "../types/api";
+
+export type UploadProgressItem = {
+  upload: DatasetUploadUrlResponse;
+  file: File;
+};
+
+export function uploadFilesWithCombinedProgress(
+  items: UploadProgressItem[],
+  onProgress: (progress: number) => void,
+) {
+  const loadedByIndex = new Map<number, number>();
+  const totalSize = items.reduce((sum, item) => sum + item.file.size, 0);
+
+  return Promise.all(
+    items.map((item, index) =>
+      new Promise<void>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open(item.upload.method, item.upload.upload_url);
+        Object.entries(item.upload.headers).forEach(([key, value]) => xhr.setRequestHeader(key, value));
+        xhr.upload.onprogress = (event) => {
+          if (event.lengthComputable && totalSize > 0) {
+            loadedByIndex.set(index, event.loaded);
+            const loaded = Array.from(loadedByIndex.values()).reduce((sum, value) => sum + value, 0);
+            onProgress(Math.min(100, Math.round((loaded / totalSize) * 100)));
+          }
+        };
+        xhr.onload = () => {
+          if (xhr.status >= 200 && xhr.status < 300) {
+            loadedByIndex.set(index, item.file.size);
+            const loaded = Array.from(loadedByIndex.values()).reduce((sum, value) => sum + value, 0);
+            onProgress(totalSize > 0 ? Math.min(100, Math.round((loaded / totalSize) * 100)) : 100);
+            resolve();
+          } else {
+            reject(new Error(`Upload failed with status ${xhr.status}.`));
+          }
+        };
+        xhr.onerror = () => reject(new Error("Upload failed before completion."));
+        xhr.send(item.file);
+      }),
+    ),
+  ).then(() => undefined);
+}
+
+export async function waitForDatasetValidation(token: string, datasetId: string): Promise<DatasetRead> {
+  for (let attempt = 0; attempt < 120; attempt += 1) {
+    const dataset = await apiFetch<DatasetRead>(`/api/v1/datasets/${datasetId}`, { headers: authHeaders(token) });
+    if (["valid", "invalid", "failed"].includes(dataset.validation_status)) {
+      return dataset;
+    }
+    await sleep(5000);
+  }
+  throw new Error("Dataset validation is still running. You can continue from History later.");
+}
+
+export async function waitForAvatarReady(token: string, avatarId: string): Promise<AvatarRead> {
+  for (let attempt = 0; attempt < 240; attempt += 1) {
+    const avatar = await apiFetch<AvatarRead>(`/api/v1/avatars/${avatarId}`, { headers: authHeaders(token) });
+    if (avatar.status === "ready") {
+      return avatar;
+    }
+    if (avatar.status === "failed") {
+      throw new Error(avatar.failure_reason || "Avatar creation failed.");
+    }
+    await sleep(10000);
+  }
+  throw new Error("Avatar creation is still running. You can continue from My Clones later.");
+}
+
+export async function waitForVideoDone(token: string, videoId: string): Promise<VideoRead> {
+  for (let attempt = 0; attempt < 180; attempt += 1) {
+    const video = await apiFetch<VideoRead>(`/api/v1/videos/${videoId}`, { headers: authHeaders(token) });
+    if (video.status === "done") {
+      return video;
+    }
+    if (video.status === "failed") {
+      throw new Error(video.failure_reason || "Video generation failed.");
+    }
+    await sleep(5000);
+  }
+  throw new Error("Video generation is still running. You can find it in History later.");
+}
+
+function sleep(ms: number) {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
